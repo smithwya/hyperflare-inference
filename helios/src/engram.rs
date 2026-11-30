@@ -284,6 +284,64 @@ impl AdvisoryMailbox {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+mod host_wait {
+    use std::sync::OnceLock;
+
+    const HWCAP2_WFXT: libc::c_ulong = 1 << 31;
+    const WAIT_LIMIT_US: u64 = 100;
+
+    pub(super) fn available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        // SAFETY: getauxval reads the process auxiliary vector and has no preconditions.
+        *AVAILABLE.get_or_init(|| unsafe { libc::getauxval(libc::AT_HWCAP2) } & HWCAP2_WFXT != 0)
+    }
+
+    pub(super) fn wait_ticks() -> u64 {
+        static TICKS: OnceLock<u64> = OnceLock::new();
+        *TICKS.get_or_init(|| {
+            let hz: u64;
+            // SAFETY: CNTFRQ_EL0 is readable at EL0 on Linux.
+            unsafe {
+                std::arch::asm!("mrs {f}, cntfrq_el0", f = out(reg) hz, options(nomem, nostack));
+            }
+            (hz.saturating_mul(WAIT_LIMIT_US) / 1_000_000).max(1)
+        })
+    }
+
+    pub(super) fn ticks() -> u64 {
+        let ticks: u64;
+        // SAFETY: CNTVCT_EL0 is readable at EL0 on Linux; ISB orders the read after earlier loads.
+        unsafe { std::arch::asm!("isb", "mrs {t}, cntvct_el0", t = out(reg) ticks, options(nostack)) };
+        ticks
+    }
+
+    /// Park until `word` may differ from `old` or `CNTVCT_EL0` reaches `deadline`, whichever is first.
+    /// Matches Linux `__cmpwait_case_64`, bounded by an absolute counter deadline so cancellation on a
+    /// separate cache line is observed promptly.
+    ///
+    /// # Safety
+    /// `word` must point to a live, 8-byte aligned `u64` in coherent memory, and `FEAT_WFxT` must be available.
+    pub(super) unsafe fn wait_change(word: *const u64, old: u64, deadline: u64) {
+        unsafe {
+            std::arch::asm!(
+                "sevl",
+                "wfe",
+                "ldxr {tmp}, [{word}]",
+                "eor {tmp}, {tmp}, {old}",
+                "cbnz {tmp}, 2f",
+                ".inst 0xd5031009", // wfet x9
+                "2:",
+                word = in(reg) word,
+                old = in(reg) old,
+                tmp = out(reg) _,
+                in("x9") deadline,
+                options(nostack),
+            );
+        }
+    }
+}
+
 enum Requests {
     Host(Vec<i64>),
     Device {
@@ -313,6 +371,27 @@ impl Requests {
             }
         }
     }
+    fn wait_step(&self, cancelled: &AtomicBool) {
+        if let Self::Device { flag, sequence, .. } = self {
+            let ready = unsafe { &*(*flag as *const AtomicU64) };
+            Self::wait_ready_word(ready, *sequence, cancelled);
+        }
+    }
+    fn wait_ready_word(ready: &AtomicU64, sequence: u64, cancelled: &AtomicBool) {
+        let observed = ready.load(Ordering::Acquire);
+        if observed == sequence || cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if host_wait::available() {
+            let deadline = host_wait::ticks().saturating_add(host_wait::wait_ticks());
+            // SAFETY: `ready` is a live, 8-byte aligned `AtomicU64` in coherent memory
+            // and `host_wait::available()` confirmed `FEAT_WFxT`.
+            unsafe { host_wait::wait_change(ready.as_ptr(), observed, deadline) };
+            return;
+        }
+        std::hint::spin_loop();
+    }
     fn read(self, cancelled: &AtomicBool) -> Result<Vec<i64>> {
         match self {
             Self::Host(ids) => Ok(ids),
@@ -328,7 +407,7 @@ impl Requests {
                     if cancelled.load(Ordering::Acquire) {
                         return Err("n-gram request cancelled".into());
                     }
-                    std::hint::spin_loop();
+                    Self::wait_ready_word(ready, sequence, cancelled);
                 }
                 Ok(unsafe { std::slice::from_raw_parts(address as *const i64, rows) }.to_vec())
             }
@@ -504,7 +583,9 @@ fn run_reader_worker(
                 }
             }
             ReaderAction::WaitReady => {
-                std::hint::spin_loop();
+                if let Some(job) = held.as_ref() {
+                    job.requests.wait_step(stop);
+                }
             }
             ReaderAction::BlockRecv => match receiver.recv() {
                 Ok(job) => held = Some(job),
@@ -1109,12 +1190,32 @@ mod tests {
         };
         thread::scope(|scope| {
             let worker = scope.spawn(|| request().read(&cancelled));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            flag.store(3, Ordering::Release);
+            std::thread::sleep(std::time::Duration::from_millis(1));
             flag.store(7, Ordering::Release);
             assert_eq!(worker.join().unwrap().unwrap(), ids);
         });
         flag.store(0, Ordering::Release);
-        cancelled.store(true, Ordering::Release);
-        assert!(request().read(&cancelled).is_err());
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let pending = request();
+                while !pending.is_ready(&cancelled) {
+                    pending.wait_step(&cancelled);
+                }
+                pending.read(&cancelled)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            flag.store(7, Ordering::Release);
+            assert_eq!(worker.join().unwrap().unwrap(), ids);
+        });
+        flag.store(0, Ordering::Release);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| request().read(&cancelled));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            cancelled.store(true, Ordering::Release);
+            assert!(worker.join().unwrap().is_err());
+        });
     }
 
     #[test]

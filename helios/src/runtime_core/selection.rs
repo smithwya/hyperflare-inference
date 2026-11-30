@@ -26,7 +26,7 @@ pub struct LoadOptions {
     pub embedding_table_resident_scales: Option<bool>,
     /// Disable advisory host row-cache warming from graph-published lookahead mailboxes.
     pub no_embedding_table_prefetch: bool,
-    /// Disk workers per table: four on Windows, one elsewhere. Share 128 slots and 8 MiB staging.
+    /// Disk workers per table: four on Linux and Windows, one elsewhere. Share 128 slots and 8 MiB staging.
     pub embedding_table_workers: Option<usize>,
     pub max_concurrency: Option<usize>,
     pub mtp_draft_tokens: Option<usize>,
@@ -46,7 +46,11 @@ impl LoadOptions {
     /// Resolve the disk-reader default without treating it as an explicit storage override.
     pub fn embedding_workers(&self) -> usize {
         self.embedding_table_workers
-            .unwrap_or(if cfg!(windows) { 4 } else { 1 })
+            .unwrap_or(if cfg!(any(target_os = "linux", windows)) {
+                4
+            } else {
+                1
+            })
     }
 
     pub(super) fn embedding_resident_scales(&self, has_tables: bool, integrated: bool) -> bool {
@@ -919,7 +923,11 @@ mod tests {
     fn embedding_worker_options_reject_invalid_counts_and_resident_storage() {
         assert_eq!(
             LoadOptions::default().embedding_workers(),
-            if cfg!(windows) { 4 } else { 1 }
+            if cfg!(any(target_os = "linux", windows)) {
+                4
+            } else {
+                1
+            }
         );
         let resident = LoadOptions {
             embedding_table_storage: Some(crate::engram::Storage::Ram),
