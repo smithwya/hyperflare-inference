@@ -378,10 +378,10 @@ impl Inputs {
                     {
                         return Err("image tensor exceeds prepared graph capacity".into());
                     }
-                    self.staging.put(
+                    self.staging.bytes(
                         &input.binding.buffer,
                         tensor.offset,
-                        tensor.bytes.iter().copied(),
+                        tensor.bytes,
                     );
                 }
                 _ => return Err("invalid image graph value source".into()),
@@ -616,20 +616,14 @@ impl Inputs {
                     if let Some(mask) = &admission.grammar_mask {
                         // A constrained mask may overlap any unconstrained range of this buffer.
                         self.unconstrained_masks.retain(|(name, _, _)| *name != binding.buffer);
-                        self.staging.i32(
-                            &binding.buffer,
-                            destination * 4,
-                            mask.iter().copied(),
-                        );
+                        self.staging
+                            .i32_slice(&binding.buffer, destination * 4, mask);
                     } else if !input.cache_mask || !self.unconstrained_masks.iter().any(|(name, offset, bytes)| {
                         *name == binding.buffer && *offset == destination * 4 && *bytes == count * 4
                     }) {
                         // Cache only rows whose graph contract preserves the uploaded mask.
-                        self.staging.put(
-                            &binding.buffer,
-                            destination * 4,
-                            std::iter::repeat_n(0xff, count * 4),
-                        );
+                        self.staging
+                            .fill(&binding.buffer, destination * 4, 0xff, count * 4);
                         if input.cache_mask {
                             self.unconstrained_masks.push((binding.buffer.clone(), destination * 4, count * 4));
                         }
@@ -841,13 +835,7 @@ impl Inputs {
                 if binding.source == ValueSource::CoreParameter {
                     write_floats(&mut self.staging, input, 0, &self.core_parameters)?;
                 } else if binding.source != ValueSource::SamplingParameters {
-                    write_raw(
-                        &mut self.staging,
-                        input,
-                        0,
-                        self.integers.len(),
-                        self.integers.iter().copied(),
-                    )?;
+                    write_slice(&mut self.staging, input, 0, &self.integers)?;
                 }
             }
         }
@@ -873,11 +861,7 @@ fn write_floats(
     let byte_offset = offset
         .checked_mul(input.dtype.size())
         .ok_or("packed input byte offset overflow")?;
-    staging.put(
-        &input.binding.buffer,
-        byte_offset,
-        values.iter().flat_map(|value| (*value).to_le_bytes()),
-    );
+    staging.f32_slice(&input.binding.buffer, byte_offset, values);
     Ok(())
 }
 
@@ -887,32 +871,12 @@ fn write_integers(
     offset: usize,
     values: &[i64],
 ) -> Result<()> {
-    for value in values {
-        let value = value
-            .checked_add(input.binding.value_offset)
-            .ok_or("input value overflow")?;
-        if input.dtype == Dtype::Int32 && i32::try_from(value).is_err() {
-            return Err("input value exceeds int32".into());
-        }
+    let delta = input.binding.value_offset;
+    if delta == 0 {
+        return write_slice(staging, input, offset, values);
     }
-    write_raw(
-        staging,
-        input,
-        offset,
-        values.len(),
-        values.iter().map(|v| v + input.binding.value_offset),
-    )
-}
-
-fn write_raw(
-    staging: &mut UploadBatch,
-    input: &BoundInput,
-    offset: usize,
-    count: usize,
-    values: impl Iterator<Item = i64> + Clone,
-) -> Result<()> {
     if offset
-        .checked_add(count)
+        .checked_add(values.len())
         .is_none_or(|end| end > input.elements)
     {
         return Err("packed values exceed prepared input storage".into());
@@ -921,12 +885,60 @@ fn write_raw(
         .checked_mul(input.dtype.size())
         .ok_or("packed input byte offset overflow")?;
     match input.dtype {
-        Dtype::Int64 => staging.i64(&input.binding.buffer, byte_offset, values),
+        Dtype::Int64 => {
+            for &value in values {
+                value.checked_add(delta).ok_or("input value overflow")?;
+            }
+            staging.i64(
+                &input.binding.buffer,
+                byte_offset,
+                values.iter().map(|&v| v + delta),
+            );
+        }
         Dtype::Int32 => {
-            if values.clone().any(|value| i32::try_from(value).is_err()) {
+            for &value in values {
+                let shifted = value.checked_add(delta).ok_or("input value overflow")?;
+                if i32::try_from(shifted).is_err() {
+                    return Err("input value exceeds int32".into());
+                }
+            }
+            staging.i32(
+                &input.binding.buffer,
+                byte_offset,
+                values.iter().map(|&v| (v + delta) as i32),
+            );
+        }
+        _ => return Err("integer source requires an integer input buffer".into()),
+    }
+    Ok(())
+}
+
+fn write_slice(
+    staging: &mut UploadBatch,
+    input: &BoundInput,
+    offset: usize,
+    values: &[i64],
+) -> Result<()> {
+    if offset
+        .checked_add(values.len())
+        .is_none_or(|end| end > input.elements)
+    {
+        return Err("packed values exceed prepared input storage".into());
+    }
+    let byte_offset = offset
+        .checked_mul(input.dtype.size())
+        .ok_or("packed input byte offset overflow")?;
+    match input.dtype {
+        Dtype::Int64 => staging.i64_slice(&input.binding.buffer, byte_offset, values),
+        Dtype::Int32 => {
+            if values.iter().any(|&value| i32::try_from(value).is_err()) {
                 return Err("input value exceeds int32".into());
             }
-            staging.i32(&input.binding.buffer, byte_offset, values.map(|v| v as i32));
+            staging.i32(
+                &input.binding.buffer,
+                byte_offset,
+                values.iter().map(|&v| v as i32),
+            );
         }
         _ => return Err("integer source requires an integer input buffer".into()),
     }

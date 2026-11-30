@@ -2445,3 +2445,25 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
         (1064i64..1576).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn upload_batch_slice_and_fill_writers_match_little_endian_encoding() {
+    let mut batch = inputs::UploadBatch::default();
+    batch.bytes("raw", 4, &[1, 2, 3]);
+    batch.fill("mask", 8, 0xff, 6);
+    batch.i32_slice("i32s", 12, &[-1, 0, 42, i32::MIN, i32::MAX]);
+    batch.i64_slice("i64s", 16, &[-1, 0, 99, i64::MIN, i64::MAX]);
+    batch.f32_slice("f32s", 20, &[0.0, -1.5, 3.25]);
+    batch.i32("i32_iter", 24, [-1, 0, 42, i32::MIN, i32::MAX]);
+    batch.i64("i64_iter", 28, [-1, 0, 99, i64::MIN, i64::MAX]);
+    let uploads = batch.uploads();
+    assert_eq!(uploads[0].bytes, &[1, 2, 3]);
+    assert_eq!(uploads[1].bytes, &[0xff; 6]);
+    assert_eq!(uploads[2].bytes, uploads[5].bytes);
+    assert_eq!(uploads[3].bytes, uploads[6].bytes);
+    let expected_f32: Vec<u8> = [0.0f32, -1.5, 3.25]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    assert_eq!(uploads[4].bytes, expected_f32.as_slice());
+}
