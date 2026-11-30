@@ -48,49 +48,8 @@ impl Fixture {
     }
 
     fn fork(&self) -> Self {
-        let cache = &self.cache;
         Self {
-            cache: PrefixCheckpointCache {
-                identity: cache.identity,
-                page_tokens: cache.page_tokens,
-                page_capacity: cache.page_capacity,
-                snapshot_capacity: cache.snapshot_capacity,
-                nodes: cache
-                    .nodes
-                    .iter()
-                    .map(|(id, node)| {
-                        (
-                            *id,
-                            Checkpoint {
-                                id: node.id,
-                                parent: node.parent,
-                                prefix: node.prefix,
-                                bucket: node.bucket,
-                                tail_pages: node.tail_pages.clone(),
-                                snapshot: node.snapshot,
-                                ready_after: node.ready_after,
-                                ready: node.ready,
-                                last_use: node.last_use,
-                                child_count: node.child_count,
-                                direct_pins: node.direct_pins,
-                                pins: node.pins,
-                                accessed: node.accessed,
-                                role: node.role,
-                            },
-                        )
-                    })
-                    .collect(),
-                prefixes: cache.prefixes.clone(),
-                owned_pages: cache.owned_pages.clone(),
-                owned_snapshots: cache.owned_snapshots.clone(),
-                retirement: cache.retirement.clone(),
-                completed: cache.completed,
-                next_id: cache.next_id,
-                clock: cache.clock,
-                ready_checkpoints: cache.ready_checkpoints,
-                unready_checkpoints: cache.unready_checkpoints,
-                tail_pages: cache.tail_pages,
-            },
+            cache: self.cache.clone(),
             ids: self.ids,
             histories: self.histories.clone(),
             original_parent: self.original_parent,
@@ -386,7 +345,7 @@ impl Fixture {
                 .sum();
             assert_eq!(checkpoint.pins, direct_sum);
             assert_eq!(
-                checkpoint.child_count,
+                checkpoint.child_count(),
                 self.cache
                     .nodes
                     .values()
@@ -424,7 +383,7 @@ impl Fixture {
             .cache
             .nodes
             .values()
-            .map(|node| (node.id, node.pins, node.child_count))
+            .map(|node| (node.id, node.pins, node.child_count()))
             .collect();
         assert!(fixture.cache.pin(CheckpointId::new(99)).is_err());
         assert!(
@@ -484,7 +443,7 @@ impl Fixture {
                 .cache
                 .nodes
                 .values()
-                .map(|node| (node.id, node.pins, node.child_count))
+                .map(|node| (node.id, node.pins, node.child_count()))
                 .collect::<Vec<_>>(),
             references
         );

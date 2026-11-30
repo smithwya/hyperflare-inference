@@ -111,6 +111,7 @@ pub struct SchedulerCapabilities {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SchedulerStats {
     pub cache_lookups: u64,
+    pub cache_query_tokens: u64,
     pub cache_hits: u64,
     pub reused_tokens: u64,
     pub snapshot_publications: u64,
@@ -126,6 +127,7 @@ pub struct SchedulerStats {
     pub snapshot_backing_pages: usize,
     pub cached_checkpoints: usize,
     pub cached_pages: usize,
+    pub evictable_kv_pages: usize,
     pub host_lookups: u64,
     pub host_hits: u64,
     pub host_reused_tokens: u64,
@@ -1178,6 +1180,7 @@ impl RequestScheduler {
             snapshot_capacity: self.limits.snapshots as usize,
             cached_checkpoints: cache.published_checkpoints,
             cached_pages: cache.cached_pages,
+            evictable_kv_pages: cache.evictable_pages,
             inbound_waiting: if self.tickets.is_empty() {
                 0
             } else {
@@ -1732,6 +1735,7 @@ impl RequestScheduler {
         let demand_epoch = checkpoints.demand_epoch;
         if let Some(id) = lookup.checkpoint { self.cache.touch(id, demand_epoch)?; }
         let message_boundaries = spec.message_boundaries;
+        let prompt_tokens = spec.prompt.len();
         self.slots[slot].generation = generation;
         self.slots[slot].request = Some(LiveRequest {
             image_slot: None,
@@ -1755,7 +1759,7 @@ impl RequestScheduler {
             phase,
             consumed_tokens: consumed,
             generated_tokens: 0,
-            prompt_tokens: spec.prompt.len(),
+            prompt_tokens,
             grammar_constrained: spec.grammar_constrained,
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
@@ -1809,7 +1813,10 @@ impl RequestScheduler {
             ticket.demand_epoch = ticket.demand_epoch.max(demand_epoch);
             ticket.role = ticket.role.max(role);
         }
-        self.stats.cache_lookups += u64::from(!spec.prompt_logprobs);
+        if !spec.prompt_logprobs {
+            self.stats.cache_lookups += 1;
+            self.stats.cache_query_tokens += prompt_tokens as u64;
+        }
         self.stats.cache_hits += u64::from(hit);
         self.stats.reused_tokens += reused;
         if inbound.is_none()

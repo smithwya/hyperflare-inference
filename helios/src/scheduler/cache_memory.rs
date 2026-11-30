@@ -11,6 +11,7 @@ use super::*;
 #[cfg(test)]
 thread_local! {
     pub(super) static STORAGE_SIMULATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EVICTION_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,33 +335,37 @@ impl RequestScheduler {
         #[cfg(test)]
         STORAGE_SIMULATIONS.set(STORAGE_SIMULATIONS.get() + 1);
         let keep_pages = keep_pages.max(self.decode_growth_pages());
-        let mut cache = self.cache.clone();
         let mut backing = self.free_backing();
+        let initial_candidates =
+            allowed.map(|allowed| self.free_snapshots.intersection(allowed).copied().collect());
+        if let Some(snapshots) = select_snapshots(
+            &backing,
+            &self.page_snapshot_refs,
+            &self.snapshot_pages,
+            initial_candidates.as_ref().unwrap_or(&self.free_snapshots),
+            keep_pages,
+            rows,
+        ) {
+            return Some(SnapshotQuote {
+                witness: snapshots.clone(),
+                snapshots,
+                victims: Vec::new(),
+                planned_rows: rows,
+                keep_pages,
+                rank,
+                protected_token_budget,
+            });
+        }
+        self.cache
+            .eviction_candidate_within_budget(Some(rank), true, protected_token_budget)?;
+        #[cfg(test)]
+        EVICTION_CLONES.set(EVICTION_CLONES.get() + 1);
+        let mut cache = self.cache.clone();
         let mut free_snapshots = self.free_snapshots.clone();
         let mut refs = self.page_snapshot_refs.clone();
         let mut victims = Vec::new();
         let mut remaining_budget = protected_token_budget;
         loop {
-            let candidates =
-                allowed.map(|allowed| free_snapshots.intersection(allowed).copied().collect());
-            if let Some(snapshots) = select_snapshots(
-                &backing,
-                &refs,
-                &self.snapshot_pages,
-                candidates.as_ref().unwrap_or(&free_snapshots),
-                keep_pages,
-                rows,
-            ) {
-                return Some(SnapshotQuote {
-                    witness: snapshots.clone(),
-                    snapshots,
-                    victims,
-                    planned_rows: rows,
-                    keep_pages,
-                    rank,
-                    protected_token_budget,
-                });
-            }
             let (id, spent) =
                 cache.eviction_candidate_within_budget(Some(rank), true, remaining_budget)?;
             if let Some(budget) = remaining_budget.as_mut() {
@@ -388,6 +393,26 @@ impl RequestScheduler {
                         }
                     }
                 }
+            }
+            let candidates =
+                allowed.map(|allowed| free_snapshots.intersection(allowed).copied().collect());
+            if let Some(snapshots) = select_snapshots(
+                &backing,
+                &refs,
+                &self.snapshot_pages,
+                candidates.as_ref().unwrap_or(&free_snapshots),
+                keep_pages,
+                rows,
+            ) {
+                return Some(SnapshotQuote {
+                    witness: snapshots.clone(),
+                    snapshots,
+                    victims,
+                    planned_rows: rows,
+                    keep_pages,
+                    rank,
+                    protected_token_budget,
+                });
             }
         }
     }
@@ -571,6 +596,76 @@ mod tests {
         s.share_snapshot_pages(&[0..3, 2..3]).unwrap();
         assert_eq!(s.reserve_snapshot(1), Some(SnapshotId(1)));
         assert_eq!(s.free_page_count(), 3);
+    }
+
+    #[test]
+    fn uncontended_and_unreclaimable_quotes_skip_cache_cloning_and_track_evictable_stats() {
+        let mut s = super::super::tests::scheduler(2, 16, 3);
+        s.scored_prefill_graphs(&[64, 512]).unwrap();
+        s.share_snapshot_pages(&[12..14, 14..16, 10..12]).unwrap();
+        EVICTION_CLONES.set(0);
+        let first_quote = s.quote_snapshots_preserving(1, 2, 4, capture_rank()).unwrap();
+        assert!(first_quote.victims.is_empty());
+        assert_eq!(EVICTION_CLONES.get(), 0);
+
+        let snap = s.reserve_snapshot(0).unwrap();
+        s.free_pages.remove(&PageId(0));
+        let mut history = PrefixHistory::new([9; 32]);
+        history.append(&(0..64).collect::<Vec<_>>(), &[]).unwrap();
+        let ckpt = s
+            .cache
+            .publish_with_retention(
+                &history,
+                &Publication {
+                    parent: None,
+                    consumed_tokens: 64,
+                    tail_pages: vec![PageId(0)],
+                    snapshot: StateSnapshot { id: snap, consumed_tokens: 64 },
+                    ready_after: Fence(0),
+                },
+                crate::cache::RetentionRole::Endpoint,
+                1,
+            )
+            .unwrap()
+            .id();
+        assert_eq!(s.stats().cached_pages, 1);
+        assert_eq!(s.stats().evictable_kv_pages, 1);
+
+        // Pinning via an admitted request drops evictable_kv_pages to 0 and records cache_query_tokens.
+        let mut hit_spec = super::super::tests::spec(80, 4);
+        hit_spec.prompt[..64].copy_from_slice(&(0..64).collect::<Vec<_>>());
+        let handle = s.admit(hit_spec).unwrap();
+        assert_eq!(s.stats().cache_lookups, 1);
+        assert_eq!(s.stats().cache_query_tokens, 80);
+        assert_eq!(s.stats().cached_pages, 1);
+        assert_eq!(s.stats().evictable_kv_pages, 0);
+
+        // Prompt-logprobs admissions bypass prefix lookup and do not increment cache_query_tokens.
+        let mut scored_spec = super::super::tests::spec(64, 0);
+        scored_spec.prompt_logprobs = true;
+        let scored = s.admit(scored_spec).unwrap();
+        assert_eq!(s.stats().cache_lookups, 1);
+        assert_eq!(s.stats().cache_query_tokens, 80);
+        s.cancel(scored).unwrap();
+
+        // While `ckpt` is pinned, exhausting remaining snapshots cannot evict anything: no clone occurs.
+        let s1 = s.reserve_snapshot(0).unwrap();
+        let s2 = s.reserve_snapshot(0).unwrap();
+        EVICTION_CLONES.set(0);
+        assert!(s.quote_snapshots(1, 0, capture_rank()).is_none());
+        assert_eq!(EVICTION_CLONES.get(), 0);
+
+        // Releasing the request unpins `ckpt`, restoring evictable_kv_pages and allowing eviction simulation.
+        s.cancel(handle).unwrap();
+        assert_eq!(s.stats().evictable_kv_pages, 1);
+        EVICTION_CLONES.set(0);
+        assert!(s.quote_snapshots_with_budget(1, 0, capture_rank(), Some(15)).is_none());
+        assert_eq!(EVICTION_CLONES.get(), 0);
+        let evicted_quote = s.quote_snapshots(1, 0, capture_rank()).unwrap();
+        assert_eq!(evicted_quote.victims, vec![ckpt]);
+        assert_eq!(EVICTION_CLONES.get(), 1);
+        s.release_snapshot(s1);
+        s.release_snapshot(s2);
     }
 
     #[test]
