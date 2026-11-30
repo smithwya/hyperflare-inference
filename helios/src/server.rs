@@ -124,6 +124,8 @@ pub struct ServerConfig {
     pub served_names: Vec<String>,
     /// Default reasoning-token cap for conversational requests without a budget.
     pub thinking_token_budget: Option<u32>,
+    /// Maximum time a request may wait in the model queue before admission (`None` disables expiration).
+    pub queue_timeout_ms: Option<u64>,
     /// Setting that raises the per-request context, appended to context rejections.
     pub context_hint: String,
     /// Setting that raises request or page capacity, appended to capacity rejections.
@@ -142,6 +144,7 @@ impl Default for ServerConfig {
             api_key: None,
             served_names: Vec::new(),
             thinking_token_budget: None,
+            queue_timeout_ms: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
             scheduling_policy: crate::scheduler::PolicyConfig::default(),
@@ -290,9 +293,13 @@ impl Server {
             .queue_capacity
             .checked_add(model.limits.max_active)
             .ok_or("HTTP request capacity overflows")?;
-        let max_encode_threads = config
-            .frontend_workers
-            .min(frontend.max_encode_threads());
+        let available_parallelism = thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get);
+        let max_encode_threads = bounded_encode_threads(
+            config.frontend_workers,
+            available_parallelism,
+            frontend.max_encode_threads(),
+        );
         let frontend = Arc::new(frontend.with_max_encode_threads(max_encode_threads));
         // SAFETY: The caller grants exclusive graph/storage access and retains
         // their owners until drain. This server propagates that obligation to the
@@ -309,6 +316,7 @@ impl Server {
                 config.log_to_stderr,
             )?
         });
+        model.set_queue_timeout(config.queue_timeout_ms.map(Duration::from_millis));
         let state = Arc::new(HttpState {
             first_response: Arc::new(latency::FirstResponseSamples::default()),
             log_to_stderr: config.log_to_stderr,
@@ -338,11 +346,12 @@ impl Server {
         let runtime_model = model.clone();
         let http_alive = Arc::new(AtomicBool::new(false));
         let worker_alive = http_alive.clone();
+        let http_workers = http_worker_threads(available_parallelism);
         let thread = match thread::Builder::new()
             .name("flare-http".into())
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
+                    .worker_threads(http_workers)
                     .enable_all()
                     .build()
                     .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(format!("cannot create HTTP runtime: {error}"), error))))?;
@@ -718,6 +727,21 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
     )
         .into_response()
 }
+fn http_worker_threads(available_parallelism: usize) -> usize {
+    if available_parallelism >= 8 { 4 } else { 2 }
+}
+
+fn bounded_encode_threads(
+    frontend_workers: usize,
+    available_parallelism: usize,
+    frontend_limit: usize,
+) -> usize {
+    let half_cores = (available_parallelism / 2).max(1);
+    (half_cores / frontend_workers.max(1))
+        .max(1)
+        .min(frontend_limit.max(1))
+}
+
 fn readiness_failure(
     message: &'static str,
     disconnected: std::sync::mpsc::RecvError,
@@ -1063,5 +1087,29 @@ mod observation_tests {
         assert_eq!(raw["worker_sm_count"], 8);
         assert_eq!(raw["state"], "running");
         assert_eq!(raw["counters"].as_array().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn http_and_encode_thread_budgets_respect_host_parallelism() {
+        assert_eq!(http_worker_threads(1), 2);
+        assert_eq!(http_worker_threads(7), 2);
+        assert_eq!(http_worker_threads(8), 4);
+        assert_eq!(http_worker_threads(20), 4);
+
+        for parallelism in [1usize, 4, 8, 16, 20, 64] {
+            let half = (parallelism / 2).max(1);
+            for workers in [1usize, 2, 4, 8, 16] {
+                let per_worker = bounded_encode_threads(workers, parallelism, 16);
+                assert!((1..=16).contains(&per_worker));
+                if workers <= half {
+                    assert!(
+                        workers * per_worker <= half,
+                        "workers={workers} per_worker={per_worker} half={half}"
+                    );
+                } else {
+                    assert_eq!(per_worker, 1);
+                }
+            }
+        }
     }
 }

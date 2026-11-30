@@ -383,6 +383,10 @@ pub(crate) fn validate_speculative_survival(rows: &[Vec<f32>], records: &[Comple
         return Err("speculative survival does not cover completion slots".into());
     }
     for (slot, row) in rows.iter().enumerate() {
+        let active = records.get(slot).is_some_and(|record| record.status != 0);
+        if !active && row.is_empty() {
+            continue;
+        }
         if records.get(slot).and_then(|record| record.vector.as_ref())
             .is_some_and(|vector| row.len() + 1 != vector.tokens.len()) {
             return Err("speculative survival width differs from completion capacity".into());
@@ -580,6 +584,7 @@ struct Resources {
 pub struct GraphExecutor {
     manifest: ExecutionManifest,
     pub(super) copy_logprobs: bool,
+    coordinated: bool,
     resources: Option<Resources>,
     resolved_uploads: Vec<ResolvedUpload>,
     startup_next: usize,
@@ -603,6 +608,7 @@ impl GraphExecutor {
     /// these inputs, graph executables, scratch or completion rows concurrently.
     pub unsafe fn new(manifest: ExecutionManifest) -> Result<Self> {
         let mut executor = unsafe { Self::new_unstarted(manifest)? };
+        executor.coordinated = false;
         for index in executor.manifest.referenced_tuning_graphs() {
             executor.run_tuning_graph(index)?;
         }
@@ -715,6 +721,7 @@ impl GraphExecutor {
         Ok(Self {
             manifest,
             copy_logprobs: true,
+            coordinated: true,
             resources: Some(Resources {
                 model,
                 copy,
@@ -1202,11 +1209,13 @@ impl GraphExecutor {
             }
         }
         self.completed = pending.fence;
-        let records = match decode_records(
+        let dense_inactive = self.coordinated || !self.copy_logprobs;
+        let records = match decode_records_with_mode(
             frame.output.bytes(),
             pending.fence,
             self.manifest.request_capacity(),
             self.manifest.completion_fields(),
+            dense_inactive,
         ) {
             Ok(records) => records,
             Err(error) => {
@@ -1224,13 +1233,14 @@ impl GraphExecutor {
             };
             let bytes = unsafe { readback.bytes() };
             let nbytes = records.len() * self.manifest.completion_token_capacity * fields * size_of::<f32>();
-            match decode_logprobs(
+            match decode_logprobs_with_mode(
                 &bytes[..nbytes],
                 &records,
                 self.manifest.max_top_logprobs()?,
                 fields,
                 pending.logprobs,
                 &pending.logprob_token_ids,
+                dense_inactive,
             ) {
                 Ok(values) => Some(values),
                 Err(error) => {
@@ -1278,11 +1288,24 @@ impl GraphExecutor {
         };
         let speculative_survival = if reads_speculative_survival(&self.manifest.graphs[pending.graph_index]) {
             frame.survival.as_ref().map(|readback| {
-                let mut rows = vec![vec![-1.0; self.manifest.completion_token_capacity - 1]; self.manifest.request_capacity()];
+                let width = self.manifest.completion_token_capacity - 1;
+                let request_capacity = self.manifest.request_capacity();
+                let mut rows = Vec::with_capacity(request_capacity);
                 // SAFETY: The completion transfer protects this frame's retained feedback bytes.
-                for (row, bytes) in rows.iter_mut().zip(unsafe { readback.bytes() }.chunks_exact((self.manifest.completion_token_capacity - 1) * 4)) {
-                    for (value, bytes) in row.iter_mut().zip(bytes.chunks_exact(4)) {
-                        *value = f32::from_ne_bytes(bytes.try_into().unwrap());
+                for (slot, bytes) in unsafe { readback.bytes() }
+                    .chunks_exact(width * 4)
+                    .take(request_capacity)
+                    .enumerate()
+                {
+                    if !dense_inactive && records[slot].status == 0 {
+                        rows.push(Vec::new());
+                    } else {
+                        rows.push(
+                            bytes
+                                .chunks_exact(4)
+                                .map(|chunk| f32::from_ne_bytes(chunk.try_into().unwrap()))
+                                .collect(),
+                        );
                     }
                 }
                 rows
@@ -1330,19 +1353,33 @@ impl GraphExecutor {
             speculative_survival,
             proposal_confidence: if self.manifest.graphs[pending.graph_index].confidence_width > 0
             {
-                let mut confidence = vec![vec![0.0; self.manifest.completion_token_capacity - 1]; self.manifest.request_capacity()];
+                let width = self.manifest.completion_token_capacity - 1;
+                let request_capacity = self.manifest.request_capacity();
                 let graph = &self.manifest.graphs[pending.graph_index];
-                for (row, bytes) in confidence
-                    .iter_mut()
+                let row_stride = 4 * self.manifest.buffer("proposal_confidence")?.shape[2];
+                let mut confidence = Vec::with_capacity(request_capacity);
+                // SAFETY: The transfer event follows the producing graph;
+                // this frame remains reserved while its sidecar is decoded.
+                for bytes in unsafe { frame.confidence.as_ref().unwrap().bytes() }
+                    .chunks_exact(row_stride)
                     .take(graph.batch_capacity)
-                    // SAFETY: The transfer event follows the producing graph;
-                    // this frame remains reserved while its sidecar is decoded.
-                    .zip(unsafe { frame.confidence.as_ref().unwrap().bytes() }
-                        .chunks_exact(4 * self.manifest.buffer("proposal_confidence")?.shape[2]))
                 {
-                    for (value, bytes) in row.iter_mut().take(graph.confidence_width).zip(bytes.chunks_exact(4)) {
+                    let mut row = vec![0.0; width];
+                    for (value, bytes) in row
+                        .iter_mut()
+                        .take(graph.confidence_width)
+                        .zip(bytes.chunks_exact(4))
+                    {
                         *value = f32::from_ne_bytes(bytes.try_into().unwrap());
                     }
+                    confidence.push(row);
+                }
+                for _ in confidence.len()..request_capacity {
+                    confidence.push(if dense_inactive {
+                        vec![0.0; width]
+                    } else {
+                        Vec::new()
+                    });
                 }
                 Some(confidence)
             } else {
@@ -1616,6 +1653,16 @@ pub(super) fn decode_records(
     capacity: usize,
     fields: usize,
 ) -> Result<CompletionRecords> {
+    decode_records_with_mode(bytes, fence, capacity, fields, true)
+}
+
+pub(super) fn decode_records_with_mode(
+    bytes: &[u8],
+    fence: Fence,
+    capacity: usize,
+    fields: usize,
+    dense_inactive: bool,
+) -> Result<CompletionRecords> {
     if !(1..=REQUEST_LANES).contains(&capacity)
         || fields <= COMPLETION_METADATA_FIELDS
         || capacity.checked_mul(fields).and_then(|n| n.checked_mul(8)) != Some(bytes.len())
@@ -1625,35 +1672,41 @@ pub(super) fn decode_records(
             "completion extent mismatch",
         ));
     }
-    let mut records = CompletionRecords {
-        records: vec![CompletionRecord::default(); capacity],
-    };
-    for (record, bytes) in records.iter_mut().zip(bytes.chunks_exact(fields * 8)) {
-        let mut fields = vec![0i64; fields];
-        for (field, bytes) in fields.iter_mut().zip(bytes.chunks_exact(8)) {
-            *field = i64::from_le_bytes(bytes.try_into().unwrap());
-        }
-        *record = CompletionRecord {
-            generation: fields[0],
-            submission_sequence: fields[1],
-            consumed_tokens: fields[2],
-            generated_tokens: fields[3],
-            token_id: fields[4],
-            status: fields[5],
-            error_code: fields[6],
-            reserved: fields[7],
-            vector: Some(TokenVector {
-                emitted_count: fields[8],
-                offered_drafts: fields[9],
-                accepted_drafts: fields[10],
-                copy_offered_mask: fields[11],
-                model_reserved: fields[12],
-                draft_cache_consumed: fields[13],
-                verification_width: fields[15],
-                tokens: fields[COMPLETION_METADATA_FIELDS..].to_vec(),
-            }),
+    let mut records = Vec::with_capacity(capacity);
+    for row_bytes in bytes.chunks_exact(fields * 8) {
+        let field = |index: usize| {
+            i64::from_le_bytes(row_bytes[index * 8..(index + 1) * 8].try_into().unwrap())
         };
-        if record.status != 0 && fields[14] != 0 {
+        let status = field(5);
+        let vector = if status == 0 && !dense_inactive {
+            None
+        } else {
+            Some(TokenVector {
+                emitted_count: field(8),
+                offered_drafts: field(9),
+                accepted_drafts: field(10),
+                copy_offered_mask: field(11),
+                model_reserved: field(12),
+                draft_cache_consumed: field(13),
+                verification_width: field(15),
+                tokens: row_bytes[COMPLETION_METADATA_FIELDS * 8..]
+                    .chunks_exact(8)
+                    .map(|chunk| i64::from_le_bytes(chunk.try_into().unwrap()))
+                    .collect(),
+            })
+        };
+        let record = CompletionRecord {
+            generation: field(0),
+            submission_sequence: field(1),
+            consumed_tokens: field(2),
+            generated_tokens: field(3),
+            token_id: field(4),
+            status,
+            error_code: field(6),
+            reserved: field(7),
+            vector,
+        };
+        if record.status != 0 && field(14) != 0 {
             return Err(Error::execution(
                 ExecutionError::Completion,
                 "reserved vector completion field must be zero",
@@ -1675,10 +1728,12 @@ pub(super) fn decode_records(
                 "invalid or stale device completion record",
             ));
         }
+        records.push(record);
     }
-    Ok(records)
+    Ok(CompletionRecords { records })
 }
 
+#[cfg(test)]
 pub(super) fn decode_logprobs(
     bytes: &[u8],
     records: &[CompletionRecord],
@@ -1687,7 +1742,29 @@ pub(super) fn decode_logprobs(
     requested: u64,
     selections: &[Vec<u32>],
 ) -> Result<Vec<Vec<Option<TokenLogprobs>>>> {
-    let token_capacity = records.first().and_then(|r| r.vector.as_ref()).map_or(DEFAULT_COMPLETION_TOKEN_CAPACITY, |v| v.tokens.len());
+    decode_logprobs_with_mode(bytes, records, k, fields, requested, selections, true)
+}
+
+pub(super) fn decode_logprobs_with_mode(
+    bytes: &[u8],
+    records: &[CompletionRecord],
+    k: usize,
+    fields: usize,
+    requested: u64,
+    selections: &[Vec<u32>],
+    dense_inactive: bool,
+) -> Result<Vec<Vec<Option<TokenLogprobs>>>> {
+    let token_capacity = records
+        .iter()
+        .find_map(|r| r.vector.as_ref().map(|v| v.tokens.len()))
+        .or_else(|| {
+            let denom = records
+                .len()
+                .checked_mul(fields)?
+                .checked_mul(size_of::<i32>())?;
+            (denom > 0 && bytes.len() % denom == 0).then_some(bytes.len() / denom)
+        })
+        .unwrap_or(DEFAULT_COMPLETION_TOKEN_CAPACITY);
     if !(1..=super::MAX_TOP_LOGPROBS).contains(&k)
         || fields < 2 + 2 * k
         || fields > super::LOGPROB_FIELDS
@@ -1699,8 +1776,16 @@ pub(super) fn decode_logprobs(
             "generation logprob frame extent mismatch",
         ));
     }
-    let mut result: Vec<Vec<Option<TokenLogprobs>>> = (0..records.len())
-        .map(|_| vec![None; token_capacity])
+    let mut result: Vec<Vec<Option<TokenLogprobs>>> = records
+        .iter()
+        .enumerate()
+        .map(|(slot, record)| {
+            if dense_inactive || (matches!(record.status, 1 | 2) && requested & (1 << slot) != 0) {
+                vec![None; token_capacity]
+            } else {
+                Vec::new()
+            }
+        })
         .collect();
     for (slot, record) in records
         .iter()

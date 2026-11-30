@@ -8,9 +8,25 @@
 use crate::Result;
 use tokenizers::{Decoder, Tokenizer, decoders::DecoderWrapper};
 
-pub(super) struct VocabularyBytes(Vec<Vec<u8>>);
+pub(super) struct VocabularyBytes {
+    data: Vec<u8>,
+    offsets: Vec<u32>,
+    special: Vec<u64>,
+    pure_byte_level: bool,
+}
 
 impl VocabularyBytes {
+    pub fn is_pure_byte_level(tokenizer: &Tokenizer) -> bool {
+        match tokenizer.get_decoder() {
+            Some(DecoderWrapper::ByteLevel(_)) => true,
+            Some(DecoderWrapper::Sequence(sequence)) => {
+                let decoders = sequence.get_decoders();
+                decoders.len() == 1 && matches!(decoders[0], DecoderWrapper::ByteLevel(_))
+            }
+            _ => false,
+        }
+    }
+
     pub fn new(tokenizer: &Tokenizer) -> Result<Self> {
         let mut mapping = std::collections::HashMap::new();
         let mut extension = u32::from(u8::MAX) + 1;
@@ -28,19 +44,71 @@ impl VocabularyBytes {
             };
             mapping.insert(char::from_u32(code).unwrap(), byte as u8);
         }
-        let mut result = Vec::with_capacity(tokenizer.get_vocab_size(true));
-        for id in 0..tokenizer.get_vocab_size(true) as u32 {
-            let token = tokenizer.id_to_token(id).unwrap_or_default().into_bytes();
-            result.push(match tokenizer.get_decoder() {
+        let size = tokenizer.get_vocab_size(true);
+        let added = tokenizer.get_added_vocabulary();
+        let mut data = Vec::with_capacity(size * 6);
+        let mut offsets = Vec::with_capacity(size + 1);
+        offsets.push(0);
+        let mut special = vec![0u64; size.div_ceil(64)];
+        for id in 0..size as u32 {
+            let raw = tokenizer.id_to_token(id).unwrap_or_default();
+            if added.is_special_token(&raw) {
+                special[id as usize / 64] |= 1u64 << (id as usize % 64);
+            }
+            let token = raw.into_bytes();
+            let decoded = match tokenizer.get_decoder() {
                 Some(decoder) => decode_piece(decoder, token, &mapping)?,
                 None => token,
-            });
+            };
+            data.extend_from_slice(&decoded);
+            let end = u32::try_from(data.len()).map_err(|_| "vocabulary byte table overflow")?;
+            offsets.push(end);
         }
-        Ok(Self(result))
+        let contiguous_ids = tokenizer
+            .get_vocab(true)
+            .values()
+            .all(|&id| (id as usize) < size);
+        Ok(Self {
+            data,
+            offsets,
+            special,
+            pure_byte_level: Self::is_pure_byte_level(tokenizer) && contiguous_ids,
+        })
     }
+
+    pub fn pure_byte_level(&self) -> bool {
+        self.pure_byte_level
+    }
+
+    pub fn is_special(&self, token: u32) -> bool {
+        let idx = token as usize;
+        self.special
+            .get(idx / 64)
+            .is_some_and(|word| word & (1u64 << (idx % 64)) != 0)
+    }
+
+    pub fn bytes_or_empty(&self, token: u32) -> &[u8] {
+        let idx = token as usize;
+        let Some(&start) = self.offsets.get(idx) else {
+            return &[];
+        };
+        let Some(&end) = self.offsets.get(idx + 1) else {
+            return &[];
+        };
+        &self.data[start as usize..end as usize]
+    }
+
     pub fn get(&self, token: u32) -> Result<&[u8]> {
-        self.0.get(token as usize).map(Vec::as_slice)
-            .ok_or_else(|| "token ID exceeds tokenizer vocabulary".into())
+        let idx = token as usize;
+        let start = *self
+            .offsets
+            .get(idx)
+            .ok_or("token ID exceeds tokenizer vocabulary")?;
+        let end = *self
+            .offsets
+            .get(idx + 1)
+            .ok_or("token ID exceeds tokenizer vocabulary")?;
+        Ok(&self.data[start as usize..end as usize])
     }
 }
 
@@ -72,15 +140,17 @@ fn decode_piece(
         DecoderWrapper::ByteLevel(_) => {
             let text = String::from_utf8(bytes)
                 .map_err(|_| "byte-level decoder requires encoded Unicode pieces")?;
-            let mut output = Vec::new();
+            let mut output = Vec::with_capacity(text.len());
+            let mut all_mapped = true;
             for character in text.chars() {
-                if let Some(byte) = mapping.get(&character) {
-                    output.push(*byte);
+                if let Some(&byte) = mapping.get(&character) {
+                    output.push(byte);
                 } else {
-                    output.extend(character.to_string().bytes());
+                    all_mapped = false;
+                    break;
                 }
             }
-            Ok(output)
+            Ok(if all_mapped { output } else { text.into_bytes() })
         }
         DecoderWrapper::Metaspace(space) => {
             let text = String::from_utf8(bytes)

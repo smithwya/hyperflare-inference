@@ -79,13 +79,15 @@ fn build_responses_tools(tools: &[Tool]) -> Value {
 pub(crate) struct Frame {
     pub event: Option<String>,
     pub data: Value,
+    pub serialized: Option<(String, bool)>,
     pub done: bool,
 }
 impl Frame {
-    fn json(data: Value) -> Self {
+    pub(crate) fn json(data: Value) -> Self {
         Self {
             event: None,
             data,
+            serialized: None,
             done: false,
         }
     }
@@ -93,7 +95,26 @@ impl Frame {
         Self {
             event: Some(name.into()),
             data,
+            serialized: None,
             done: false,
+        }
+    }
+    fn serialized_delta(event: Option<&str>, payload: String, has_stream_text: bool) -> Self {
+        #[cfg(test)]
+        let data = serde_json::from_str(&payload).expect("valid serialized delta JSON");
+        #[cfg(not(test))]
+        let data = Value::Null;
+        Self {
+            event: event.map(str::to_owned),
+            data,
+            serialized: Some((payload, has_stream_text)),
+            done: false,
+        }
+    }
+    pub fn has_stream_text(&self) -> bool {
+        match &self.serialized {
+            Some((_, visible)) => *visible,
+            None => crate::server::latency::stream_text(&self.data),
         }
     }
     pub fn sse(self) -> axum::response::sse::Event {
@@ -103,10 +124,69 @@ impl Frame {
         }
         event.data(if self.done {
             "[DONE]".into()
+        } else if let Some((payload, _)) = self.serialized {
+            payload
         } else {
             self.data.to_string()
         })
     }
+}
+
+#[derive(serde::Serialize)]
+struct ChatTextDelta<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+struct ChatChoiceDelta<'a> {
+    index: usize,
+    delta: ChatTextDelta<'a>,
+    finish_reason: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+struct ChatDeltaChunk<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [ChatChoiceDelta<'a>; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<Option<()>>,
+}
+
+#[derive(serde::Serialize)]
+struct CompletionChoiceDelta<'a> {
+    index: usize,
+    text: &'a str,
+    logprobs: Option<()>,
+    finish_reason: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+struct CompletionDeltaChunk<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [CompletionChoiceDelta<'a>; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<Option<()>>,
+}
+
+#[derive(serde::Serialize)]
+struct ResponsesDeltaEvent<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    sequence_number: u64,
+    item_id: &'a str,
+    output_index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_index: Option<usize>,
+    delta: &'a str,
 }
 #[derive(Clone, Default)]
 struct Usage {
@@ -310,6 +390,50 @@ impl Encoder {
         }
         Frame::json(data)
     }
+    fn serialized_chat_text_delta(
+        &self,
+        index: usize,
+        content: Option<&str>,
+        reasoning_content: Option<&str>,
+    ) -> Frame {
+        let visible = content.is_some_and(|s| !s.is_empty())
+            || reasoning_content.is_some_and(|s| !s.is_empty());
+        let chunk = ChatDeltaChunk {
+            id: &self.id,
+            object: "chat.completion.chunk",
+            created: self.created,
+            model: &self.model,
+            choices: [ChatChoiceDelta {
+                index,
+                delta: ChatTextDelta {
+                    content,
+                    reasoning_content,
+                },
+                finish_reason: None,
+            }],
+            usage: self.include_usage.then_some(None),
+        };
+        let payload = serde_json::to_string(&chunk).expect("chat delta serialization cannot fail");
+        Frame::serialized_delta(None, payload, visible)
+    }
+    fn serialized_completion_delta(&self, index: usize, text: &str) -> Frame {
+        let chunk = CompletionDeltaChunk {
+            id: &self.id,
+            object: "text_completion",
+            created: self.created,
+            model: &self.model,
+            choices: [CompletionChoiceDelta {
+                index,
+                text,
+                logprobs: None,
+                finish_reason: None,
+            }],
+            usage: self.include_usage.then_some(None),
+        };
+        let payload =
+            serde_json::to_string(&chunk).expect("completion delta serialization cannot fail");
+        Frame::serialized_delta(None, payload, !text.is_empty())
+    }
     pub fn start(&mut self) -> Vec<Frame> {
         match self.protocol {
             Protocol::Chat => vec![self.chunk(0, json!({"role":"assistant","content":""}), Value::Null)],
@@ -451,21 +575,39 @@ impl Encoder {
                 }
             }
             (Protocol::Responses, Change::Delta(i, text)) => {
-                let name = match &self.outputs[0].blocks[i] {
-                    Block::Text(_) => "response.output_text.delta",
-                    Block::Reasoning(_) => "response.reasoning_text.delta",
+                let (name, content_index, visible) = match &self.outputs[0].blocks[i] {
+                    Block::Text(_) => ("response.output_text.delta", Some(0), !text.is_empty()),
+                    Block::Reasoning(_) => {
+                        ("response.reasoning_text.delta", Some(0), !text.is_empty())
+                    }
                     Block::Tool { name, .. } => {
                         if self.tool(name).is_some_and(|t| t.custom) {
                             return Ok(frames);
                         }
-                        "response.function_call_arguments.delta"
+                        ("response.function_call_arguments.delta", None, false)
                     }
                 };
-                let mut data = json!({"item_id":self.item_id(i),"output_index":i,"delta":text});
-                if !matches!(&self.outputs[0].blocks[i], Block::Tool { .. }) {
-                    data["content_index"] = json!(0);
+                if self.logprob_format.is_none() {
+                    let item_id = self.item_id(i);
+                    let sequence_number = self.sequence;
+                    self.sequence += 1;
+                    let payload = serde_json::to_string(&ResponsesDeltaEvent {
+                        kind: name,
+                        sequence_number,
+                        item_id: &item_id,
+                        output_index: i,
+                        content_index,
+                        delta: &text,
+                    })
+                    .expect("responses delta serialization cannot fail");
+                    frames.push(Frame::serialized_delta(Some(name), payload, visible));
+                } else {
+                    let mut data = json!({"item_id":self.item_id(i),"output_index":i,"delta":text});
+                    if let Some(ci) = content_index {
+                        data["content_index"] = json!(ci);
+                    }
+                    frames.push(self.named(name, data));
                 }
-                frames.push(self.named(name, data));
             }
             (Protocol::Responses, Change::End(i)) => {
                 if let Block::Tool {
@@ -625,11 +767,38 @@ impl Encoder {
             for event in single.into_iter().chain(group.into_iter().flatten()) {
                 if self.protocol == Protocol::Chat {
                     for delta in self.chats[index].apply(vec![event.clone()])? {
+                        if !self.continuous_usage
+                            && let Some(obj) = delta.as_object()
+                            && obj.len() == 1
+                        {
+                            if let Some(content) = obj.get("content").and_then(Value::as_str) {
+                                frames.push(self.serialized_chat_text_delta(
+                                    index,
+                                    Some(content),
+                                    None,
+                                ));
+                                continue;
+                            }
+                            if let Some(reasoning) =
+                                obj.get("reasoning_content").and_then(Value::as_str)
+                            {
+                                frames.push(self.serialized_chat_text_delta(
+                                    index,
+                                    None,
+                                    Some(reasoning),
+                                ));
+                                continue;
+                            }
+                        }
                         frames.push(self.chunk(index, delta, Value::Null));
                     }
                 } else if self.protocol == Protocol::Completions {
                     if let Event::Content(text) = &event {
-                        frames.push(self.chunk(index, json!(text), Value::Null));
+                        if !self.continuous_usage {
+                            frames.push(self.serialized_completion_delta(index, text));
+                        } else {
+                            frames.push(self.chunk(index, json!(text), Value::Null));
+                        }
                     }
                 }
                 for change in self.outputs[index].apply(event, &self.id)? {
@@ -724,6 +893,7 @@ impl Encoder {
                     frames.push(Frame {
                         event: None,
                         data: Value::Null,
+                        serialized: None,
                         done: true,
                     });
                 }

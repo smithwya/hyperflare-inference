@@ -548,6 +548,8 @@ impl Active<'_> {
     }
 }
 
+const NO_QUEUE_TIMEOUT_NS: u64 = u64::MAX;
+
 pub struct ModelRuntime {
     sender: mpsc::SyncSender<Vec<Incoming>>,
     stop: Arc<AtomicBool>,
@@ -555,6 +557,7 @@ pub struct ModelRuntime {
     config: Arc<ModelConfig>,
     event_capacity: usize,
     capacity: Arc<tokio::sync::Semaphore>,
+    queue_timeout_ns: Arc<std::sync::atomic::AtomicU64>,
     thread: Mutex<Option<JoinHandle<Shutdown>>>,
     shutdown: Mutex<Option<Shutdown>>,
     finished: Arc<(Mutex<bool>, Condvar)>,
@@ -617,6 +620,8 @@ impl ModelRuntime {
         let worker_config = config.clone();
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_finished = finished.clone();
+        let queue_timeout_ns = Arc::new(std::sync::atomic::AtomicU64::new(NO_QUEUE_TIMEOUT_NS));
+        let worker_queue_timeout = queue_timeout_ns.clone();
         let mut metrics =
             super::metrics::Metrics::new(
                 config.limits.pages,
@@ -779,6 +784,7 @@ impl ModelRuntime {
                     receiver,
                     queue_capacity,
                 );
+                worker.queue_timeout_ns = Some(worker_queue_timeout);
                 worker.attach_store(store);
                 if worker.config.contract.vision.enabled() {
                     worker.image_preparation = Some(ImagePreparation::new(worker_input_store));
@@ -831,6 +837,7 @@ impl ModelRuntime {
                 event_capacity,
                 input_store,
                 capacity,
+                queue_timeout_ns,
                 thread: Mutex::new(Some(thread)),
                 shutdown: Mutex::new(None),
                 finished,
@@ -857,6 +864,17 @@ impl ModelRuntime {
 
     pub(super) fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
         self.input_store.as_ref()
+    }
+
+    pub fn set_queue_timeout(&self, timeout: Option<std::time::Duration>) {
+        let limit_ns = timeout.map_or(NO_QUEUE_TIMEOUT_NS, |duration| {
+            duration.as_nanos().min((NO_QUEUE_TIMEOUT_NS - 1) as u128) as u64
+        });
+        self.queue_timeout_ns.store(limit_ns, Ordering::Release);
+    }
+
+    pub(super) fn has_queue_timeout(&self) -> bool {
+        self.queue_timeout_ns.load(Ordering::Acquire) != NO_QUEUE_TIMEOUT_NS
     }
 
     pub fn healthy(&self) -> bool {
@@ -1137,6 +1155,7 @@ struct Worker<'a> {
     admissions: Vec<Option<crate::model::Admission>>,
     inputs: Option<crate::model::Inputs>,
     queue_capacity: usize,
+    queue_timeout_ns: Option<Arc<std::sync::atomic::AtomicU64>>,
     store: Option<Box<dyn flare_selene::HostStore>>,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
     store_progress: u64,
@@ -1172,6 +1191,7 @@ impl<'a> Worker<'a> {
             scheduler,
             receiver,
             queue_capacity,
+            queue_timeout_ns: None,
             store: None,
             deferred_stores: Vec::new(),
             store_progress: 0,
@@ -1282,6 +1302,21 @@ impl<'a> Worker<'a> {
         } else {
             std::time::Duration::from_millis(2)
         }
+    }
+
+    fn queue_timeout_limit_ns(&self) -> Option<u64> {
+        self.queue_timeout_ns
+            .as_ref()
+            .map(|limit| limit.load(Ordering::Acquire))
+            .filter(|&limit| limit != NO_QUEUE_TIMEOUT_NS)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_queue_timeout_ms(&mut self, timeout_ms: Option<u64>) {
+        let limit_ns = timeout_ms.map_or(NO_QUEUE_TIMEOUT_NS, |ms| {
+            ms.saturating_mul(1_000_000).min(NO_QUEUE_TIMEOUT_NS - 1)
+        });
+        self.queue_timeout_ns = Some(Arc::new(std::sync::atomic::AtomicU64::new(limit_ns)));
     }
 
     fn attach_store(&mut self, store: Option<Box<dyn flare_selene::HostStore>>) {
@@ -1443,6 +1478,10 @@ impl<'a> Worker<'a> {
                 progress = true;
             }
         }
+        if let Some(limit_ns) = self.queue_timeout_limit_ns() {
+            let now_ns = super::observation::monotonic_ns();
+            progress |= expire_pending_queue(&mut self.pending, now_ns, limit_ns);
+        }
         while self.scheduler.has_available_slot() {
             let now = std::time::Instant::now();
             for incoming in self.pending.iter_mut().chain(self.parked.iter_mut().map(|(incoming, _)| incoming)) {
@@ -1491,6 +1530,18 @@ impl<'a> Worker<'a> {
                     incoming.finish_cancelled(parked.carried);
                 }
                 self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if parked.is_none()
+                && let Some(limit_ns) = self.queue_timeout_limit_ns()
+                && super::observation::monotonic_ns().saturating_sub(incoming.arrival_ns)
+                    > limit_ns
+            {
+                incoming.reject_admission(Error::admission(
+                    AdmissionError::Capacity,
+                    "request timed out waiting in the model queue",
+                ));
+                progress = true;
                 continue;
             }
             if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
@@ -4281,6 +4332,58 @@ mod tests {
         assert_eq!(scheduler.free_page_count(), 1);
         assert_eq!(scheduler.free_snapshot_count(), 2);
     }
+
+    #[test]
+    fn expired_pending_entries_reject_with_capacity_admission_error() {
+        let (mut expired, mut expired_gen) = stream(2);
+        expired.arrival_ns = 100;
+        let (mut fresh, mut fresh_gen) = stream(2);
+        fresh.arrival_ns = 900;
+
+        let mut pending = VecDeque::from([expired, fresh]);
+        assert!(expire_pending_queue(&mut pending, 1_000, 500));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].arrival_ns, 900);
+
+        assert!(matches!(
+            expired_gen.events.try_recv(),
+            Ok(GenerationEvent::AdmissionRejected(Error::Admission(
+                AdmissionError::Capacity(_)
+            )))
+        ));
+        assert_eq!(
+            super::super::status(&expired_gen.failure()),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(matches!(
+            fresh_gen.events.try_recv(),
+            Err(async_mpsc::error::TryRecvError::Empty)
+        ));
+    }
+}
+
+fn expire_pending_queue(
+    pending: &mut VecDeque<Incoming>,
+    now_ns: u64,
+    limit_ns: u64,
+) -> bool {
+    let mut expired_any = false;
+    let mut retained = VecDeque::with_capacity(pending.len());
+    while let Some(incoming) = pending.pop_front() {
+        if !incoming.cancelled.load(Ordering::Acquire)
+            && now_ns.saturating_sub(incoming.arrival_ns) > limit_ns
+        {
+            incoming.reject_admission(Error::admission(
+                AdmissionError::Capacity,
+                "request timed out waiting in the model queue",
+            ));
+            expired_any = true;
+        } else {
+            retained.push_back(incoming);
+        }
+    }
+    *pending = retained;
+    expired_any
 }
 
 #[cfg(test)]

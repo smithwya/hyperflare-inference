@@ -1402,3 +1402,78 @@ fn persistent_worker_manifest_validation_enforces_handles_alignment_and_cardinal
         );
     }
 }
+
+#[test]
+fn sparse_poll_decoding_skips_inactive_vectors_and_sidecar_rows() {
+    let mut vector = TokenVector {
+        emitted_count: 2,
+        offered_drafts: 3,
+        accepted_drafts: 1,
+        copy_offered_mask: 0b01,
+        verification_width: 4,
+        tokens: vec![-1; 8],
+        ..Default::default()
+    };
+    vector.tokens[..2].copy_from_slice(&[11, 12]);
+    let active = CompletionRecord {
+        generation: 5,
+        submission_sequence: 7,
+        consumed_tokens: 20,
+        generated_tokens: 2,
+        token_id: 12,
+        status: 1,
+        vector: Some(vector),
+        ..Default::default()
+    };
+    let row_fields = COMPLETION_METADATA_FIELDS + 8;
+    let mut bytes = vec![0u8; 4 * row_fields * 8];
+    for (dst, field) in bytes[2 * row_fields * 8..3 * row_fields * 8]
+        .chunks_exact_mut(8)
+        .zip(active.fields())
+    {
+        dst.copy_from_slice(&field.to_le_bytes());
+    }
+    let records =
+        transport::decode_records_with_mode(&bytes, Fence(7), 4, row_fields, false).unwrap();
+    assert!(records[0].vector.is_none());
+    assert!(records[1].vector.is_none());
+    assert_eq!(records[2], active);
+    assert!(records[3].vector.is_none());
+
+    let survival = vec![
+        Vec::new(),
+        Vec::new(),
+        vec![0.8, 0.5, -1.0, -1.0, -1.0, -1.0, -1.0],
+        Vec::new(),
+    ];
+    transport::validate_speculative_survival(&survival, &records).unwrap();
+    let mut invalid_survival = survival;
+    invalid_survival[2] = Vec::new();
+    assert!(transport::validate_speculative_survival(&invalid_survival, &records).is_err());
+
+    let logprob_fields = 4;
+    let mut logprob_bytes = vec![0u8; 4 * 8 * logprob_fields * 4];
+    for (pos, token) in [11i32, 12i32].into_iter().enumerate() {
+        let base = (2 * 8 + pos) * logprob_fields * 4;
+        logprob_bytes[base..base + 4].copy_from_slice(&token.to_ne_bytes());
+        logprob_bytes[base + 4..base + 8].copy_from_slice(&(-0.25f32).to_bits().to_ne_bytes());
+        logprob_bytes[base + 8..base + 12].copy_from_slice(&token.to_ne_bytes());
+        logprob_bytes[base + 12..base + 16].copy_from_slice(&(-0.25f32).to_bits().to_ne_bytes());
+    }
+    let decoded_logprobs = transport::decode_logprobs_with_mode(
+        &logprob_bytes,
+        &records,
+        1,
+        logprob_fields,
+        1 << 2,
+        &[],
+        false,
+    )
+    .unwrap();
+    assert!(decoded_logprobs[0].is_empty());
+    assert!(decoded_logprobs[1].is_empty());
+    assert_eq!(decoded_logprobs[2].len(), 8);
+    assert_eq!(decoded_logprobs[2][0].as_ref().unwrap().token, 11);
+    assert_eq!(decoded_logprobs[2][1].as_ref().unwrap().token, 12);
+    assert!(decoded_logprobs[3].is_empty());
+}

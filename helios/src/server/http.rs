@@ -341,7 +341,7 @@ pub(super) async fn generate(
         Ok(g) => g,
         Err(e) => return rejection(&state, protocol, &id, "admission", e),
     };
-    if !decoded.stream
+    if (!decoded.stream || state.model.has_queue_timeout())
         && let Err(e) = runtime::await_admission(&mut generation).await
     {
         return rejection(&state, protocol, &id, "admission", e);
@@ -448,11 +448,21 @@ pub(super) async fn generate(
                 }
             }
         }
+        let coalesce_tokens = streaming
+            && decoded.request.options.logprobs.is_none()
+            && !observation.timestamps
+            && !observation.token_ids;
+        let mut pending_events: Vec<Option<GenerationEvent>> = (0..size).map(|_| None).collect();
+        let mut first_token_seen = vec![false; size];
         let mut cursor = 0;
-        while generations.iter().any(Option::is_some) {
+        while generations.iter().any(Option::is_some) || pending_events.iter().any(Option::is_some) {
             let (index, event) = std::future::poll_fn(|cx| {
                 for offset in 0..size {
                     let i = (cursor + offset) % size;
+                    if let Some(event) = pending_events[i].take() {
+                        cursor = (i + 1) % size;
+                        return Poll::Ready((i, event));
+                    }
                     if let Some(generation) = &mut generations[i] {
                         match generation.events.poll_recv(cx) {
                             Poll::Ready(Some(event)) => {
@@ -480,9 +490,27 @@ pub(super) async fn generate(
                 GenerationEvent::LogprobToken(value) => decoders[index]
                     .push_logprob(value)
                     .and_then(|events| encoder.apply(index, events)),
-                GenerationEvent::Token(token) => decoders[index]
-                    .push(token)
-                    .and_then(|events| encoder.apply(index, events)),
+                GenerationEvent::Token(token) => {
+                    let can_drain = coalesce_tokens && first_token_seen[index];
+                    first_token_seen[index] = true;
+                    decoders[index]
+                        .push(token)
+                        .and_then(|mut events| {
+                            if can_drain
+                                && let Some(generation) = generations[index].as_mut()
+                            {
+                                drain_queued_tokens(
+                                    &mut generation.events,
+                                    &mut pending_events[index],
+                                    |next| {
+                                        events.extend(decoders[index].push(next)?);
+                                        Ok(())
+                                    },
+                                )?;
+                            }
+                            encoder.apply(index, coalesce_output_events(events))
+                        })
+                }
                 GenerationEvent::Protocol(pieces) => decoders[index]
                     .push_protocol(pieces)
                     .and_then(|events| encoder.apply(index, events)),
@@ -507,11 +535,7 @@ pub(super) async fn generate(
                         if continuous_usage {
                             data["usage"] = encoder.usage_value();
                         }
-                        yield Delivery::Frame(Frame {
-                            event: None,
-                            data,
-                            done: false,
-                        });
+                        yield Delivery::Frame(Frame::json(data));
                     }
                     Ok(vec![])
                 }
@@ -604,7 +628,7 @@ pub(super) async fn generate(
         let events = delivery.filter_map(move |event| {
             let event = match event {
                 Delivery::Frame(frame) => {
-                    if super::latency::stream_text(&frame.data) { first_response.output(); }
+                    if frame.has_stream_text() { first_response.output(); }
                     Some(Ok::<_, Infallible>(frame.sse()))
                 }
                 Delivery::Failed(error, frame) => {
@@ -648,10 +672,115 @@ pub(super) async fn generate(
     }
 }
 
+fn drain_queued_tokens(
+    receiver: &mut tokio::sync::mpsc::Receiver<GenerationEvent>,
+    pending: &mut Option<GenerationEvent>,
+    mut on_token: impl FnMut(u32) -> crate::Result<()>,
+) -> crate::Result<()> {
+    debug_assert!(pending.is_none());
+    while let Ok(event) = receiver.try_recv() {
+        match event {
+            GenerationEvent::Token(token) => on_token(token)?,
+            other => {
+                *pending = Some(other);
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn coalesce_output_events(events: Vec<crate::output::Event>) -> Vec<crate::output::Event> {
+    use crate::output::Event;
+    let mut merged: Vec<Event> = Vec::with_capacity(events.len());
+    for event in events {
+        match (merged.last_mut(), event) {
+            (Some(Event::Content(prev)), Event::Content(next)) => prev.push_str(&next),
+            (Some(Event::Reasoning(prev)), Event::Reasoning(next)) => prev.push_str(&next),
+            (
+                Some(Event::ToolArguments {
+                    index: prev_idx,
+                    text: prev,
+                }),
+                Event::ToolArguments {
+                    index: next_idx,
+                    text: next,
+                },
+            ) if *prev_idx == next_idx => prev.push_str(&next),
+            (_, other) => merged.push(other),
+        }
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn queued_token_burst_drain_coalesces_deltas_and_preserves_terminal_event() {
+        use crate::output::Event;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        tx.try_send(GenerationEvent::Token(10)).unwrap();
+        tx.try_send(GenerationEvent::Token(11)).unwrap();
+        tx.try_send(GenerationEvent::Token(12)).unwrap();
+        tx.try_send(GenerationEvent::Error(Error::from("stream closed")))
+            .unwrap();
+
+        let mut pending = None;
+        let mut drained = Vec::new();
+        drain_queued_tokens(&mut rx, &mut pending, |token| {
+            drained.push(token);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(drained, vec![10, 11, 12]);
+        assert!(matches!(
+            pending,
+            Some(GenerationEvent::Error(ref err)) if err.to_string() == "stream closed"
+        ));
+
+        let coalesced = coalesce_output_events(vec![
+            Event::Reasoning("step ".into()),
+            Event::Reasoning("one".into()),
+            Event::Content("hello".into()),
+            Event::Content(" world".into()),
+            Event::ToolBegin {
+                index: 0,
+                name: "read".into(),
+                id: Some("call_1".into()),
+            },
+            Event::ToolArguments {
+                index: 0,
+                text: "{\"a\":".into(),
+            },
+            Event::ToolArguments {
+                index: 0,
+                text: "1}".into(),
+            },
+            Event::ToolEnd { index: 0 },
+        ]);
+        assert_eq!(
+            coalesced,
+            vec![
+                Event::Reasoning("step one".into()),
+                Event::Content("hello world".into()),
+                Event::ToolBegin {
+                    index: 0,
+                    name: "read".into(),
+                    id: Some("call_1".into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: "{\"a\":1}".into(),
+                },
+                Event::ToolEnd { index: 0 },
+            ]
+        );
+    }
+
     #[test]
     fn failure_logs_include_utc_time_request_stage_and_typed_code() {
         let error = Error::admission(AdmissionError::Capacity, "full\nretry");

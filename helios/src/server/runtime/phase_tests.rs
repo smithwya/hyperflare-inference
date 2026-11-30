@@ -3731,6 +3731,7 @@ fn group_runtime(
             config: Arc::new(fixture.config.clone()),
             event_capacity: 16,
             capacity: Arc::new(tokio::sync::Semaphore::new(capacity)),
+            queue_timeout_ns: Arc::new(std::sync::atomic::AtomicU64::new(super::NO_QUEUE_TIMEOUT_NS)),
             thread: Mutex::new(None),
             shutdown: Mutex::new(None),
             finished: Arc::new((Mutex::new(false), Condvar::new())),
@@ -4243,6 +4244,7 @@ fn http_state_for(
         config: Arc::new(fixture.config),
         event_capacity: 64,
         capacity: Arc::new(Semaphore::new(4)),
+        queue_timeout_ns: Arc::new(std::sync::atomic::AtomicU64::new(super::NO_QUEUE_TIMEOUT_NS)),
         thread: Mutex::new(None),
         shutdown: Mutex::new(Some(Shutdown {
             drained: true,
@@ -8316,4 +8318,31 @@ fn prepare_inference_enables_speculative_grammar_reasoning_only_for_eligible_env
     assert!(incoming.prompt.grammar_reasoning.is_none());
     assert!(!incoming.speculative_grammar_reasoning());
     assert!(incoming.spec().grammar_constrained);
+}
+
+#[test]
+fn worker_admit_rejects_expired_pending_entries_with_503_before_prefill() {
+    super::super::observation::initialize_clock();
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.set_queue_timeout_ms(Some(1));
+
+    let (expired, expired_out) = fixture.incoming(vec![1, 2, 3], 4);
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let (fresh, mut fresh_out) = fixture.incoming(vec![4, 5, 6], 4);
+    sender.send(vec![expired, fresh]).unwrap();
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.scheduler.stats().active_requests, 1);
+    assert_eq!(worker.metrics.admitted.load(Ordering::Relaxed), 1);
+    assert_eq!(worker.metrics.failed.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        super::super::status(&expired_out.failure()),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(matches!(
+        fresh_out.events.try_recv(),
+        Err(async_mpsc::error::TryRecvError::Empty)
+    ));
 }

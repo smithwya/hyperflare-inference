@@ -172,7 +172,7 @@ pub(super) fn prepare_validated_inference(
     }
     let object = &object;
     let structured = opts.constraint.is_some();
-    let (normalized, raw, options) = template_inputs(frontend, request, index)?;
+    let (mut normalized, raw, options) = template_inputs(frontend, request, index)?;
     let (rendered, echo) = if let Some(raw) = raw {
         let (mut token_ids, echo, decoded_text) = match raw {
             RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone(), None),
@@ -211,7 +211,7 @@ pub(super) fn prepare_validated_inference(
             echo,
         )
     } else {
-        (frontend.render_chat(&normalized, &options)?, String::new())
+        (frontend.render_chat_in_place(&mut normalized, &options)?, String::new())
     };
     let images = describe_images(&rendered.image_sources, processor, input_store)?;
     let mut output = if raw.is_some() {

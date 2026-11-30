@@ -1154,6 +1154,36 @@ impl Frontend {
         options: &Map<String, Json>,
     ) -> Result<RenderedPrompt> {
         match self.prompt_encoder {
+            PromptEncoder::Jinja => {
+                if messages.is_empty() {
+                    return Err(Error::frontend(FrontendError::Input(Failure::new(
+                        "Cannot apply chat template to an empty conversation. Provide at least one message.",
+                    ))));
+                }
+                let mut owned = messages.to_vec();
+                self.render_jinja(&mut owned, options)
+            }
+            PromptEncoder::TmlV0 => tml::render(self, messages, options),
+            PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => {
+                deepseek::render(self, messages, options)
+            }
+        }
+    }
+
+    pub fn render_chat_owned(
+        &self,
+        mut messages: Vec<Json>,
+        options: &Map<String, Json>,
+    ) -> Result<RenderedPrompt> {
+        self.render_chat_in_place(&mut messages, options)
+    }
+
+    pub fn render_chat_in_place(
+        &self,
+        messages: &mut Vec<Json>,
+        options: &Map<String, Json>,
+    ) -> Result<RenderedPrompt> {
+        match self.prompt_encoder {
             PromptEncoder::Jinja => {}
             PromptEncoder::TmlV0 => return tml::render(self, messages, options),
             PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => {
@@ -1170,7 +1200,7 @@ impl Frontend {
 
     fn render_jinja(
         &self,
-        messages: &[Json],
+        messages: &mut Vec<Json>,
         options: &Map<String, Json>,
     ) -> Result<RenderedPrompt> {
         let mut context = self.defaults.clone();
@@ -1212,7 +1242,6 @@ impl Frontend {
                 ))));
             }
         }
-        let mut messages = messages.to_vec();
         let mut image_sources = Vec::new();
         let mut image_checkpoint_hints = Vec::new();
         let mut checkpoint_hints = Vec::new();
@@ -1253,26 +1282,29 @@ impl Frontend {
             }
         }
         let final_text = continuation
-            .map(|field| self.mark_continuation(&mut messages, &field))
+            .map(|field| self.mark_continuation(messages, &field))
             .transpose()?;
-        context.insert("messages".into(), Json::Array(messages));
+        context.insert("messages".into(), Json::Array(std::mem::take(messages)));
         let default_names: Vec<_> = self
             .defaults
             .keys()
             .filter(|name| !options.contains_key(*name) && name.as_str() != "messages")
             .map(String::as_str)
             .collect();
-        let rendered = self
+        let render_result = self
             .template
             .as_ref()
             .unwrap()
-            .render_with_defaults(&context, &checkpoint_hints, &default_names)
-            .map_err(|error| {
-                Error::frontend(FrontendError::Template(Failure::caused_by(
-                    error.message.clone(),
-                    error,
-                )))
-            })?;
+            .render_with_defaults(&context, &checkpoint_hints, &default_names);
+        if let Some(Json::Array(returned)) = context.remove("messages") {
+            *messages = returned;
+        }
+        let rendered = render_result.map_err(|error| {
+            Error::frontend(FrontendError::Template(Failure::caused_by(
+                error.message.clone(),
+                error,
+            )))
+        })?;
         let ordinary = rendered.ordinary;
         let marks = rendered.marks;
         let rendered = rendered.text;
@@ -1537,9 +1569,20 @@ impl Frontend {
     }
 
     pub fn incremental_decoder(&self, skip_special_tokens: bool) -> IncrementalDecoder<'_> {
+        let fast_vocab = vocabulary::VocabularyBytes::is_pure_byte_level(&self.tokenizer)
+            .then(|| {
+                self.vocabulary_bytes
+                    .get_or_init(|| vocabulary::VocabularyBytes::new(&self.tokenizer))
+                    .as_ref()
+                    .ok()
+                    .filter(|vocab| vocab.pure_byte_level())
+            })
+            .flatten();
         IncrementalDecoder {
             tokenizer: &self.tokenizer,
+            fast_vocab,
             skip_special_tokens,
+            carry: Vec::new(),
             ids: Vec::new(),
             prefix: String::new(),
             prefix_index: 0,
@@ -1550,7 +1593,9 @@ impl Frontend {
 
 pub struct IncrementalDecoder<'a> {
     tokenizer: &'a Tokenizer,
+    fast_vocab: Option<&'a vocabulary::VocabularyBytes>,
     skip_special_tokens: bool,
+    carry: Vec<u8>,
     ids: Vec<u32>,
     prefix: String,
     prefix_index: usize,
@@ -1565,6 +1610,31 @@ impl IncrementalDecoder<'_> {
             ))));
         }
         if token_ids.is_empty() {
+            return Ok(None);
+        }
+        if let Some(vocab) = self.fast_vocab {
+            for &id in token_ids {
+                if !(self.skip_special_tokens && vocab.is_special(id)) {
+                    self.carry.extend_from_slice(vocab.bytes_or_empty(id));
+                }
+            }
+            if self.carry.is_empty() {
+                return Ok(None);
+            }
+            if let Ok(valid) = std::str::from_utf8(&self.carry) {
+                if !valid.ends_with('\u{FFFD}') {
+                    let text = valid.to_owned();
+                    self.carry.clear();
+                    return Ok(Some(text));
+                }
+                return Ok(None);
+            }
+            let lossy = String::from_utf8_lossy(&self.carry);
+            if !lossy.ends_with('\u{FFFD}') {
+                let text = lossy.into_owned();
+                self.carry.clear();
+                return Ok(Some(text));
+            }
             return Ok(None);
         }
         tokenizers::tokenizer::step_decode_stream(
@@ -1585,6 +1655,9 @@ impl IncrementalDecoder<'_> {
 
     #[cfg(feature = "server")]
     pub(crate) fn pending_text(&self) -> Result<String> {
+        if self.fast_vocab.is_some() {
+            return Ok(String::from_utf8_lossy(&self.carry).into_owned());
+        }
         let text = self.tokenizer.decode(&self.ids, self.skip_special_tokens).map_err(|e| e.to_string())?;
         Ok(text.strip_prefix(&self.prefix).ok_or("decoder changed its emitted prefix")?.to_owned())
     }
@@ -1592,6 +1665,12 @@ impl IncrementalDecoder<'_> {
     pub fn finish(&mut self) -> Result<String> {
         if self.finished {
             return Ok(String::new());
+        }
+        if self.fast_vocab.is_some() {
+            let suffix = String::from_utf8_lossy(&self.carry).into_owned();
+            self.carry.clear();
+            self.finished = true;
+            return Ok(suffix);
         }
         let remainder = self
             .tokenizer
@@ -2370,5 +2449,99 @@ mod tests {
         assert_eq!(frontend.max_encode_threads(), 4);
         let frontend = frontend.with_max_encode_threads(64);
         assert_eq!(frontend.max_encode_threads(), PARALLEL_ENCODE_MAX_THREADS);
+    }
+
+    #[test]
+    fn byte_level_incremental_decoder_matches_step_decode_stream_on_utf8_and_specials() {
+        use tokenizers::{AddedToken, decoders::DecoderWrapper, models::bpe::{BPE, Vocab}};
+
+        // Pieces covering ASCII, 3-byte UTF-8 ("世" = E4 B8 96), 4-byte emoji (F0 9F 9A 80),
+        // invalid byte 0xFF ("ÿ" in GPT-2 byte-level = 0xFF), literal U+FFFD (EF BF BD),
+        // plus special and ordinary added tokens with non-mapped spaces/Unicode.
+        let pieces = [
+            "Ġhello",
+            "ä",
+            "¸",
+            "ĸ",
+            "ð",
+            "Ŀ",
+            "ļ",
+            "Ģ",
+            "ÿ",
+            "ï",
+            "¿",
+            "½",
+            "!",
+        ];
+        let vocab: Vocab = pieces
+            .iter()
+            .enumerate()
+            .map(|(i, piece)| ((*piece).to_owned(), i as u32))
+            .collect();
+        let mut tokenizer = Tokenizer::new(
+            BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap(),
+        );
+        tokenizer.with_decoder(Some(
+            serde_json::from_value::<DecoderWrapper>(serde_json::json!({
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": false,
+                "use_regex": false,
+            }))
+            .unwrap(),
+        ));
+        let _ = tokenizer.add_special_tokens([AddedToken::from("<|eot|>", true)]);
+        let _ = tokenizer.add_tokens([AddedToken::from("café 世界", false)]);
+
+        let eot_id = tokenizer.token_to_id("<|eot|>").unwrap();
+        let added_id = tokenizer.token_to_id("café 世界").unwrap();
+
+        let mut frontend = role_frontend("");
+        frontend.tokenizer = tokenizer.clone();
+
+        let sequences: &[&[u32]] = &[
+            &[0, 1, 2, 3, eot_id, 4, 5, 6, 7, added_id, 12],
+            &[1, 2],                         // incomplete trailing UTF-8 flushed at finish()
+            &[8, 0, 8],                      // invalid byte before valid text and at tail
+            &[9, 10, 11, 12],                // literal U+FFFD followed by ASCII
+            &[9, 10, 11],                    // literal U+FFFD at stream end
+            &[eot_id, 1, eot_id, 2, 3],      // special token interleaved inside split UTF-8
+        ];
+
+        for skip_special in [false, true] {
+            for &seq in sequences {
+                for chunk_size in [1usize, 2, 3, 5] {
+                    let mut fast = frontend.incremental_decoder(skip_special);
+                    assert!(fast.fast_vocab.is_some());
+                    let mut ref_ids = Vec::new();
+                    let mut ref_prefix = String::new();
+                    let mut ref_index = 0usize;
+
+                    for chunk in seq.chunks(chunk_size) {
+                        let actual = fast.push(chunk).unwrap();
+                        let expected = tokenizers::tokenizer::step_decode_stream(
+                            &tokenizer,
+                            chunk.to_vec(),
+                            skip_special,
+                            &mut ref_ids,
+                            &mut ref_prefix,
+                            &mut ref_index,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            actual, expected,
+                            "skip_special={skip_special} chunk_size={chunk_size} seq={seq:?}"
+                        );
+                    }
+                    let fast_tail = fast.finish().unwrap();
+                    let ref_full = tokenizer.decode(&ref_ids, skip_special).unwrap();
+                    let ref_tail = ref_full.strip_prefix(&ref_prefix).unwrap();
+                    assert_eq!(
+                        fast_tail, ref_tail,
+                        "finish mismatch skip_special={skip_special} chunk_size={chunk_size} seq={seq:?}"
+                    );
+                }
+            }
+        }
     }
 }

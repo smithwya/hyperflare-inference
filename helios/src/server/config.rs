@@ -338,6 +338,15 @@ impl Bootstrap {
                     .filter(|&value| value > 0)
                     .ok_or("server configuration thinking_token_budget must be a positive 32-bit integer"))
                 .transpose()?,
+            queue_timeout_ms: object
+                .get("queue_timeout_ms")
+                .filter(|value| !value.is_null())
+                .map(|value| {
+                    value.as_u64().ok_or(
+                        "server configuration queue_timeout_ms must be a nonnegative integer or null",
+                    )
+                })
+                .transpose()?,
             api_key: Some(optional_text("api_key")?).filter(|key| !key.is_empty()),
             served_names,
             context_hint: optional_text("context_hint")?,
@@ -857,6 +866,25 @@ mod tests {
                 terminal_markers: vec![],
             });
         let loaded = Bootstrap::load(&declared.to_string(), &manifest).unwrap();
+        assert_eq!(loaded.server.queue_timeout_ms, None);
+        declared["queue_timeout_ms"] = json!(2500);
+        assert_eq!(
+            Bootstrap::load(&declared.to_string(), &manifest)
+                .unwrap()
+                .server
+                .queue_timeout_ms,
+            Some(2500)
+        );
+        declared["queue_timeout_ms"] = Value::Null;
+        assert_eq!(
+            Bootstrap::load(&declared.to_string(), &manifest)
+                .unwrap()
+                .server
+                .queue_timeout_ms,
+            None
+        );
+        declared["queue_timeout_ms"] = json!(-1);
+        assert!(Bootstrap::load(&declared.to_string(), &manifest).is_err());
         let rendered = loaded
             .frontend
             .render_chat(
