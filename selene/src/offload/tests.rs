@@ -1395,3 +1395,76 @@ fn prepare_restore_only_emits_no_steps_and_preserves_summary() {
 
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn cgroup_v2_bounds_clamp_total_and_available_across_ancestor_hierarchy() {
+    let root = test_directory();
+    let parent = root.join("workload.slice/worker.scope/instance_1");
+    let leaf = parent.join("subtask_0");
+    std::fs::create_dir_all(&leaf).unwrap();
+
+    // Unbounded hierarchy ("max" everywhere) imposes no ceiling.
+    std::fs::write(parent.join("memory.max"), "max\n").unwrap();
+    std::fs::write(parent.join("memory.current"), "8589934592\n").unwrap();
+    std::fs::write(leaf.join("memory.max"), "max\n").unwrap();
+    std::fs::write(leaf.join("memory.current"), "1073741824\n").unwrap();
+    let cgroup_proc = "0::/workload.slice/worker.scope/instance_1/subtask_0\n";
+    assert_eq!(cgroup_v2_bounds_at(cgroup_proc, &root), None);
+
+    let gib = 1u64 << 30;
+    let meminfo = format!(
+        "MemTotal: {} kB\nMemAvailable: {} kB\n",
+        128 * (1 << 20),
+        96 * (1 << 20)
+    );
+    assert_eq!(
+        available_memory_with_cgroup(&meminfo, (128 * gib) as usize, None).unwrap(),
+        (96 * gib) as usize
+    );
+
+    // Finite ancestor limit (memory.max = 64 GiB, current = 48 GiB -> 16 GiB free)
+    // clamps available memory even when the leaf cgroup reports "max".
+    std::fs::write(parent.join("memory.max"), format!("{}\n", 64 * gib)).unwrap();
+    std::fs::write(parent.join("memory.current"), format!("{}\n", 48 * gib)).unwrap();
+    let bounds = cgroup_v2_bounds_at(cgroup_proc, &root);
+    assert_eq!(bounds, Some((64 * gib, 16 * gib)));
+    assert_eq!(
+        available_memory_with_cgroup(&meminfo, (128 * gib) as usize, bounds).unwrap(),
+        (16 * gib) as usize
+    );
+
+    // Tighter child limit caps total while tighter parent usage caps remaining free bytes.
+    std::fs::write(leaf.join("memory.max"), format!("{}\n", 32 * gib)).unwrap();
+    std::fs::write(leaf.join("memory.current"), format!("{}\n", 4 * gib)).unwrap();
+    assert_eq!(
+        cgroup_v2_bounds_at(cgroup_proc, &root),
+        Some((32 * gib, 16 * gib))
+    );
+    assert_eq!(
+        host_pool_budget_from(16 * gib, 32 * gib, 2 * gib, true),
+        (16 * gib)
+            .saturating_sub(2 * gib)
+            .saturating_sub(host_reserve_bytes(32 * gib))
+    );
+
+    // Usage at or above memory.max saturates remaining headroom to zero.
+    std::fs::write(parent.join("memory.current"), format!("{}\n", 65 * gib)).unwrap();
+    let exhausted = cgroup_v2_bounds_at(cgroup_proc, &root);
+    assert_eq!(exhausted, Some((32 * gib, 0)));
+    assert_eq!(
+        available_memory_with_cgroup(&meminfo, usize::MAX, exhausted).unwrap(),
+        0
+    );
+
+    // Container root cgroup ("0::/") and invalid/non-v2 entries behave safely.
+    std::fs::write(root.join("memory.max"), format!("{}\n", 24 * gib)).unwrap();
+    std::fs::write(root.join("memory.current"), format!("{}\n", 8 * gib)).unwrap();
+    assert_eq!(
+        cgroup_v2_bounds_at("0::/\n", &root),
+        Some((24 * gib, 16 * gib))
+    );
+    assert_eq!(cgroup_v2_bounds_at("1:memory:/legacy\n", &root), None);
+    assert_eq!(cgroup_v2_bounds_at("0::/../escape\n", &root), None);
+
+    std::fs::remove_dir_all(root).unwrap();
+}

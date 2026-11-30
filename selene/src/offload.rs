@@ -934,7 +934,71 @@ pub fn host_pool_budget_from(
     available.saturating_sub(future).saturating_sub(reserve)
 }
 
-pub fn available_memory(meminfo: &str, total: usize) -> Result<usize> {
+/// Inspect the unified cgroup v2 hierarchy from the process leaf up to `root`,
+/// returning `(min_memory_max, min_remaining_bytes)` when any ancestor sets a
+/// finite `memory.max` (`!= "max"`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn cgroup_v2_bounds_at(
+    cgroup_text: &str,
+    root: &std::path::Path,
+) -> Option<(u64, u64)> {
+    let relative = cgroup_text
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?
+        .trim()
+        .trim_start_matches('/');
+    if relative.split('/').any(|part| part == "..") {
+        return None;
+    }
+    let mut dir = if relative.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(relative)
+    };
+    let mut min_max = None::<u64>;
+    let mut min_free = None::<u64>;
+    loop {
+        if let Ok(max_text) = std::fs::read_to_string(dir.join("memory.max")) {
+            let max_trimmed = max_text.trim();
+            if max_trimmed != "max"
+                && let Ok(limit) = max_trimmed.parse::<u64>()
+            {
+                let free = match std::fs::read_to_string(dir.join("memory.current"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                {
+                    Some(current) => limit.saturating_sub(current),
+                    None => limit,
+                };
+                min_max = Some(min_max.map_or(limit, |prev| prev.min(limit)));
+                min_free = Some(min_free.map_or(free, |prev| prev.min(free)));
+            }
+        }
+        if dir == root {
+            break;
+        }
+        let Some(parent) = dir.parent() else {
+            break;
+        };
+        if !parent.starts_with(root) {
+            break;
+        }
+        dir = parent.to_path_buf();
+    }
+    min_max.zip(min_free)
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_v2_bounds() -> Option<(u64, u64)> {
+    let cgroup_text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    cgroup_v2_bounds_at(&cgroup_text, std::path::Path::new("/sys/fs/cgroup"))
+}
+
+pub(crate) fn available_memory_with_cgroup(
+    meminfo: &str,
+    total: usize,
+    cgroup: Option<(u64, u64)>,
+) -> Result<usize> {
     let available = meminfo.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
         if fields.next()? != "MemAvailable:" {
@@ -943,9 +1007,23 @@ pub fn available_memory(meminfo: &str, total: usize) -> Result<usize> {
         let kib = fields.next()?.parse::<usize>().ok()?;
         (fields.next()? == "kB").then_some(kib)?.checked_mul(1024)
     });
-    available.map(|n| n.min(total)).ok_or_else(|| {
+    let mut limit = total;
+    if let Some((cgroup_max, cgroup_free)) = cgroup {
+        limit = limit
+            .min(usize::try_from(cgroup_max).unwrap_or(usize::MAX))
+            .min(usize::try_from(cgroup_free).unwrap_or(usize::MAX));
+    }
+    available.map(|n| n.min(limit)).ok_or_else(|| {
         crate::Error::new("Linux MemAvailable is required to size integrated GPU memory")
     })
+}
+
+pub fn available_memory(meminfo: &str, total: usize) -> Result<usize> {
+    #[cfg(target_os = "linux")]
+    let cgroup = cgroup_v2_bounds();
+    #[cfg(not(target_os = "linux"))]
+    let cgroup = None;
+    available_memory_with_cgroup(meminfo, total, cgroup)
 }
 /// Keep the same scaled server allowance and system share as integrated GPU planning.
 pub fn host_pool_budget(future: u64) -> Result<u64> {
@@ -958,7 +1036,7 @@ pub fn host_pool_budget_with_reserve(future: u64, apply_reserve: bool) -> Result
     #[cfg(unix)]
     let (available, total) = {
         let info = std::fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
-        let total = info
+        let mut total = info
             .lines()
             .find_map(|line| {
                 let mut fields = line.split_whitespace();
@@ -969,7 +1047,17 @@ pub fn host_pool_budget_with_reserve(future: u64, apply_reserve: bool) -> Result
             .ok_or_else(|| {
                 crate::Error::new("Linux MemTotal is required to budget local intake memory")
             })?;
-        (available_memory(&info, usize::MAX)? as u64, total)
+        #[cfg(target_os = "linux")]
+        let cgroup = cgroup_v2_bounds();
+        #[cfg(not(target_os = "linux"))]
+        let cgroup = None;
+        if let Some((cgroup_max, _)) = cgroup {
+            total = total.min(cgroup_max);
+        }
+        (
+            available_memory_with_cgroup(&info, usize::MAX, cgroup)? as u64,
+            total,
+        )
     };
     #[cfg(windows)]
     let (available, total) = unsafe {
