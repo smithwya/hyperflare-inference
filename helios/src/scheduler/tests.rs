@@ -3940,3 +3940,80 @@ fn scheduler_enumerates_arbitrary_prepared_batch_capacities_and_preserves_legacy
         }
     }
 }
+
+#[test]
+fn precomputed_prefix_history_matches_worker_lookup_and_rebuilds_on_mismatch() {
+    let mut s = scheduler(2, 64, 4);
+    let request = spec(100, 16);
+    let h = s.admit(request.clone()).unwrap();
+    init(&mut s, 1);
+    let prefill = s.plan().unwrap();
+    s.commit(&prefill, Fence(2)).unwrap();
+    s.complete(Fence(2), &records(h, 2, 100, 1, 7, 1), Default::default())
+        .unwrap();
+    retain_prompt(&mut s, 3);
+    s.cancel(h).unwrap();
+
+    let mut precomputed = PrefixHistory::new(s.identity);
+    precomputed.append(&request.prompt, &[]).unwrap();
+    let expected = s.plan_admission(&request).unwrap();
+    let reused = s
+        .plan_admission_with_history(&request, Some(precomputed))
+        .unwrap();
+    assert_eq!(reused.resident_tokens(), 100);
+    assert_eq!(reused.lookup, expected.lookup);
+    assert_eq!(reused.history().key_at(100), expected.history().key_at(100));
+
+    let mut wrong_identity = PrefixHistory::new([99; 32]);
+    wrong_identity.append(&request.prompt, &[]).unwrap();
+    let rebuilt_identity = s
+        .plan_admission_with_history(&request, Some(wrong_identity))
+        .unwrap();
+    assert_eq!(rebuilt_identity.lookup, expected.lookup);
+
+    let mut stale_tokens = PrefixHistory::new(s.identity);
+    stale_tokens.append(&request.prompt[..64], &[]).unwrap();
+    let rebuilt_tokens = s
+        .plan_admission_with_history(&request, Some(stale_tokens))
+        .unwrap();
+    assert_eq!(rebuilt_tokens.lookup, expected.lookup);
+
+    let mut conditioned = request.clone();
+    conditioned.conditioning = vec![ConditioningEvent {
+        position: 32,
+        identity: [5; 32],
+    }];
+    let mut unconditioned_history = PrefixHistory::new(s.identity);
+    unconditioned_history
+        .append(&conditioned.prompt, &[])
+        .unwrap();
+    let expected_conditioned = s.plan_admission(&conditioned).unwrap();
+    let rebuilt_conditioned = s
+        .plan_admission_with_history(&conditioned, Some(unconditioned_history))
+        .unwrap();
+    assert_eq!(rebuilt_conditioned.resident_tokens(), 0);
+    assert_eq!(
+        rebuilt_conditioned.history().key_at(100),
+        expected_conditioned.history().key_at(100)
+    );
+
+    let defs = [crate::model::contract::CoreParameter {
+        name: "gain".into(),
+        default_value: 0.0,
+        range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 1.0 }),
+    }];
+    let params = std::collections::BTreeMap::from([("gain".into(), 0.5)]);
+    let mut unsalted = PrefixHistory::new(s.identity);
+    unsalted.append(&request.prompt, &[]).unwrap();
+    let expected_salted = s
+        .plan_admission_with_core_parameters(&request, &defs, &params)
+        .unwrap();
+    let rebuilt_salted = s
+        .plan_admission_with_core_parameters_and_history(&request, &defs, &params, Some(unsalted))
+        .unwrap();
+    assert_eq!(rebuilt_salted.resident_tokens(), 0);
+    assert_eq!(
+        rebuilt_salted.history().key_at(100),
+        expected_salted.history().key_at(100)
+    );
+}

@@ -642,6 +642,8 @@ pub struct RequestScheduler {
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
     page_snapshot_refs: Vec<u32>,
+    snapshot_epoch: u64,
+    evictable_backing_cache: std::cell::Cell<(u64, u64, usize)>,
     retired: Vec<RetiredRequest>,
     submissions: BTreeMap<Fence, Submission>,
     completed: Fence,
@@ -736,6 +738,8 @@ impl RequestScheduler {
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
+            snapshot_epoch: 0,
+            evictable_backing_cache: std::cell::Cell::new((u64::MAX, u64::MAX, 0)),
             retired: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),
@@ -1180,7 +1184,7 @@ impl RequestScheduler {
             snapshot_capacity: self.limits.snapshots as usize,
             cached_checkpoints: cache.published_checkpoints,
             cached_pages: cache.cached_pages,
-            evictable_kv_pages: cache.evictable_pages,
+            evictable_kv_pages: cache.evictable_pages + self.evictable_snapshot_backing_pages(cache),
             inbound_waiting: if self.tickets.is_empty() {
                 0
             } else {
@@ -1495,7 +1499,12 @@ impl RequestScheduler {
     /// Validates the request, builds its prefix history, and looks up the GPU
     /// cache without reserving anything.
     pub fn plan_admission(&mut self, spec: &RequestSpec) -> Result<AdmissionPlan> {
-        self.plan_admission_with_core_parameters(spec, &[], &Default::default())
+        self.plan_admission_with_core_parameters_and_history(
+            spec,
+            &[],
+            &Default::default(),
+            None,
+        )
     }
 
     /// Validates the request and its resolved core parameters, builds its
@@ -1505,6 +1514,43 @@ impl RequestScheduler {
         spec: &RequestSpec,
         parameters: &[crate::model::contract::CoreParameter],
         core_parameters: &crate::model::CoreParameters,
+    ) -> Result<AdmissionPlan> {
+        self.plan_admission_with_core_parameters_and_history(
+            spec,
+            parameters,
+            core_parameters,
+            None,
+        )
+    }
+
+    /// Validates the request, reuses `precomputed` when it matches this
+    /// scheduler's identity, prompt tokens, and conditioning events (building a
+    /// fresh [`PrefixHistory`] otherwise), and looks up the GPU cache without
+    /// reserving resources.
+    pub fn plan_admission_with_history(
+        &mut self,
+        spec: &RequestSpec,
+        precomputed: Option<PrefixHistory>,
+    ) -> Result<AdmissionPlan> {
+        self.plan_admission_with_core_parameters_and_history(
+            spec,
+            &[],
+            &Default::default(),
+            precomputed,
+        )
+    }
+
+    /// Validates the request and its resolved core parameters, reuses
+    /// `precomputed` when it matches this scheduler's identity, core
+    /// parameters, prompt tokens, and conditioning events (building a fresh
+    /// salted [`PrefixHistory`] otherwise), and looks up the GPU cache without
+    /// reserving resources.
+    pub fn plan_admission_with_core_parameters_and_history(
+        &mut self,
+        spec: &RequestSpec,
+        parameters: &[crate::model::contract::CoreParameter],
+        core_parameters: &crate::model::CoreParameters,
+        precomputed: Option<PrefixHistory>,
     ) -> Result<AdmissionPlan> {
         if spec.prompt.is_empty()
             || spec.message_boundaries.first() == Some(&0)
@@ -1528,14 +1574,30 @@ impl RequestScheduler {
             ));
         }
         self.free_slot()?;
-        let parameter_values = parameters.iter().map(|parameter| {
-            (
-                parameter.name.as_str(),
-                core_parameters[parameter.name.as_str()],
+        let parameter_values = || {
+            parameters.iter().map(|parameter| {
+                (
+                    parameter.name.as_str(),
+                    core_parameters[parameter.name.as_str()],
+                )
+            })
+        };
+        let history = match precomputed.filter(|history| {
+            history.matches_with_core_parameters(
+                self.identity,
+                parameter_values(),
+                &spec.prompt,
+                &spec.conditioning,
             )
-        });
-        let mut history = PrefixHistory::with_core_parameters(self.identity, parameter_values);
-        history.append(&spec.prompt, &spec.conditioning)?;
+        }) {
+            Some(history) => history,
+            None => {
+                let mut history =
+                    PrefixHistory::with_core_parameters(self.identity, parameter_values());
+                history.append(&spec.prompt, &spec.conditioning)?;
+                history
+            }
+        };
         if spec.prompt_logprobs && self.scored_prefill_catalog.is_empty() {
             return Err(crate::Error::admission(crate::AdmissionError::Invalid,
                 "prompt logprobs are not available in this model core"));

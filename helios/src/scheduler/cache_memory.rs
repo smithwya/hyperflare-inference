@@ -213,6 +213,7 @@ impl RequestScheduler {
             );
         }
         self.snapshot_pages = ranges.to_vec();
+        self.snapshot_epoch = self.snapshot_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -240,6 +241,7 @@ impl RequestScheduler {
                 self.page_snapshot_refs[page as usize] += 1;
             }
         }
+        self.snapshot_epoch = self.snapshot_epoch.wrapping_add(1);
     }
 
     pub(super) fn reserve_snapshot(&mut self, keep_pages: usize) -> Option<SnapshotId> {
@@ -580,6 +582,67 @@ impl RequestScheduler {
                 }
             }
         }
+        self.snapshot_epoch = self.snapshot_epoch.wrapping_add(1);
+    }
+
+    /// Shared snapshot-backing KV page ids that evicting unpinned checkpoints would free.
+    pub(super) fn evictable_snapshot_backing_pages(
+        &self,
+        cache: crate::cache::CacheStats,
+    ) -> usize {
+        let compute = || {
+            if self.snapshot_pages.is_empty()
+                || self.stats.snapshot_backing_pages == 0
+                || cache.published_checkpoints == 0
+            {
+                return 0;
+            }
+            let snapshots = self.cache.reclaimable_snapshots();
+            if snapshots.is_empty() {
+                return 0;
+            }
+            let mut reclaimable_refs = vec![0u32; self.limits.pages as usize];
+            for snapshot in snapshots {
+                if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize) {
+                    for page in range.clone() {
+                        reclaimable_refs[page as usize] += 1;
+                    }
+                }
+            }
+            reclaimable_refs
+                .into_iter()
+                .zip(&self.page_snapshot_refs)
+                .filter(|&(reclaimable, &total)| reclaimable > 0 && reclaimable == total)
+                .count()
+        };
+        let fast = if self.snapshot_pages.is_empty()
+            || self.stats.snapshot_backing_pages == 0
+            || cache.published_checkpoints == 0
+        {
+            0
+        } else {
+            let reserved_snapshots = self.limits.snapshots as usize - self.free_snapshots.len();
+            if cache.published_checkpoints == reserved_snapshots && !self.cache.has_pins() {
+                self.stats.snapshot_backing_pages
+            } else {
+                let key = (self.cache.mutation_epoch(), self.snapshot_epoch);
+                let (cached_cache, cached_snap, cached_pages) = self.evictable_backing_cache.get();
+                if (cached_cache, cached_snap) == key {
+                    cached_pages
+                } else {
+                    let pages = compute();
+                    self.evictable_backing_cache.set((key.0, key.1, pages));
+                    pages
+                }
+            }
+        };
+        #[cfg(test)]
+        assert_eq!(
+            fast,
+            compute(),
+            "evictable snapshot-backing fast path or epoch cache diverged from exact scan"
+        );
+        fast
     }
 }
 #[cfg(test)]
@@ -629,7 +692,8 @@ mod tests {
             .unwrap()
             .id();
         assert_eq!(s.stats().cached_pages, 1);
-        assert_eq!(s.stats().evictable_kv_pages, 1);
+        assert_eq!(s.stats().snapshot_backing_pages, 2);
+        assert_eq!(s.stats().evictable_kv_pages, 3);
 
         // Pinning via an admitted request drops evictable_kv_pages to 0 and records cache_query_tokens.
         let mut hit_spec = super::super::tests::spec(80, 4);
@@ -655,9 +719,10 @@ mod tests {
         assert!(s.quote_snapshots(1, 0, capture_rank()).is_none());
         assert_eq!(EVICTION_CLONES.get(), 0);
 
-        // Releasing the request unpins `ckpt`, restoring evictable_kv_pages and allowing eviction simulation.
+        // Releasing the request unpins `ckpt`, restoring evictable_kv_pages while keeping live `s1`/`s2` backing active.
         s.cancel(handle).unwrap();
-        assert_eq!(s.stats().evictable_kv_pages, 1);
+        assert_eq!(s.stats().snapshot_backing_pages, 6);
+        assert_eq!(s.stats().evictable_kv_pages, 3);
         EVICTION_CLONES.set(0);
         assert!(s.quote_snapshots_with_budget(1, 0, capture_rank(), Some(15)).is_none());
         assert_eq!(EVICTION_CLONES.get(), 0);
@@ -666,6 +731,49 @@ mod tests {
         assert_eq!(EVICTION_CLONES.get(), 1);
         s.release_snapshot(s1);
         s.release_snapshot(s2);
+    }
+
+    #[test]
+    fn overlapping_live_snapshot_excludes_shared_backing_from_evictable_kv_pages() {
+        let mut s = super::super::tests::scheduler(1, 8, 2);
+        s.share_snapshot_pages(&[0..3, 2..4]).unwrap();
+        let snap = SnapshotId(0);
+        s.reserve_snapshot_id(snap);
+        let mut history = PrefixHistory::new(s.identity);
+        history.append(&(0..64).collect::<Vec<_>>(), &[]).unwrap();
+        s.free_pages.remove(&PageId(7));
+        let _ckpt = s
+            .cache
+            .publish_with_retention(
+                &history,
+                &Publication {
+                    parent: None,
+                    consumed_tokens: 64,
+                    tail_pages: vec![PageId(7)],
+                    snapshot: StateSnapshot { id: snap, consumed_tokens: 64 },
+                    ready_after: Fence(0),
+                },
+                crate::cache::RetentionRole::Endpoint,
+                1,
+            )
+            .unwrap()
+            .id();
+        // Idle: 1 tail page + 3 snapshot-backing pages (0..3) are all reclaimable; 4 pages free.
+        assert_eq!(s.free_page_count(), 4);
+        assert_eq!(s.stats().snapshot_backing_pages, 3);
+        assert_eq!(s.stats().evictable_kv_pages, 4);
+
+        // Reserving overlapping SnapshotId(1) (2..4) makes page 2 shared with a live non-evictable owner:
+        // only tail page 7 and exclusive backing pages 0..2 (3 pages total) remain evictable.
+        let live = SnapshotId(1);
+        s.reserve_snapshot_id(live);
+        assert_eq!(s.free_page_count(), 3);
+        assert_eq!(s.stats().snapshot_backing_pages, 4);
+        assert_eq!(s.stats().evictable_kv_pages, 3);
+
+        s.release_snapshot(live);
+        assert_eq!(s.free_page_count(), 4);
+        assert_eq!(s.stats().evictable_kv_pages, 4);
     }
 
     #[test]

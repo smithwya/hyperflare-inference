@@ -320,6 +320,7 @@ pub struct PrefixCheckpointCache {
     tail_pages: usize,
     evictable_pages: usize,
     direct_pin_total: u64,
+    mutation_epoch: u64,
 }
 
 impl PrefixCheckpointCache {
@@ -353,11 +354,13 @@ impl PrefixCheckpointCache {
             tail_pages: 0,
             evictable_pages: 0,
             direct_pin_total: 0,
+            mutation_epoch: 0,
         })
     }
 
     /// Add a checkpoint entering `nodes` to the counts and eviction set `stats` and `evict` read.
     fn count(&mut self, node: &Checkpoint) {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         if node.ready {
             self.ready_checkpoints += 1;
         } else {
@@ -374,6 +377,7 @@ impl PrefixCheckpointCache {
 
     /// Remove a checkpoint leaving `nodes` from the counts and eviction set.
     fn uncount(&mut self, node: &Checkpoint) {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         if node.ready {
             self.ready_checkpoints -= 1;
         } else {
@@ -389,6 +393,7 @@ impl PrefixCheckpointCache {
     }
 
     fn mutate_node(&mut self, id: CheckpointId, f: impl FnOnce(&mut Checkpoint)) {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let node = self.nodes.get_mut(&id).unwrap();
         let was_evictable = node.is_evictable();
         let old_rank = node.retention_rank();
@@ -446,9 +451,16 @@ impl PrefixCheckpointCache {
         })
     }
 
-    #[cfg(feature = "server")]
     pub(crate) fn has_pins(&self) -> bool {
         self.direct_pin_total != 0
+    }
+
+    pub(crate) fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch
+    }
+
+    pub(crate) fn reclaimable_snapshots(&self) -> Vec<SnapshotId> {
+        self.reclaimable(&[]).snapshots
     }
 
     pub(crate) fn single_child(&self, id: CheckpointId) -> Option<CheckpointId> {

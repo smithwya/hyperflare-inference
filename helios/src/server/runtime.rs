@@ -33,6 +33,7 @@ pub struct Prompt {
     pub data: crate::model::PromptData,
     pub conditioned_inputs: Vec<crate::frontend::images::PreparedImageInput>,
     pub conditioning: Vec<ConditioningEvent>,
+    pub prefix_history: Option<crate::cache::PrefixHistory>,
     pub sampling: SamplingParameters,
     pub core_parameters: crate::model::CoreParameters,
     pub max_new_tokens: u32,
@@ -1574,6 +1575,11 @@ impl<'a> Worker<'a> {
             let admission = if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
             {
+                let prefix_history = incoming
+                    .pool_plan
+                    .is_none()
+                    .then(|| incoming.prompt.prefix_history.take())
+                    .flatten();
                 admit_with_host_store(
                     &mut self.scheduler,
                     store.as_mut(),
@@ -1581,6 +1587,7 @@ impl<'a> Worker<'a> {
                     spec,
                     &self.config.contract.core_parameters,
                     &incoming.prompt.core_parameters,
+                    prefix_history,
                     incoming.pool_plan.as_ref(),
                     checkpoint_accounting,
                     self.prefill_rate,
@@ -1599,6 +1606,7 @@ impl<'a> Worker<'a> {
                     spec,
                     &self.config.contract.core_parameters,
                     &incoming.prompt.core_parameters,
+                    incoming.prompt.prefix_history.take(),
                     checkpoint_accounting,
                 )
             };
@@ -2515,6 +2523,7 @@ impl<'a> Worker<'a> {
         crate::model::prompt_metadata(&mut incoming.prompt.data)
             .extend_text(incoming.prompt.tokens.len(), tokens.len())?;
         incoming.prompt.tokens = tokens;
+        incoming.prompt.prefix_history = None;
         incoming.prompt.max_new_tokens = remaining;
         if let Some(mode) = grammar_reasoning_mode {
             incoming.grammar_reasoning_mode = Some(mode);
@@ -3116,12 +3125,16 @@ fn begin_pool_lookup(
     if incoming.pool_plan.is_some() && !retry {
         return;
     }
+    if incoming.pool_plan.is_none() && !scheduler.has_available_slot() {
+        return;
+    }
     let plan = match incoming.pool_plan.as_ref() {
         Some(plan) => scheduler.refresh_admission_plan(plan),
-        None => scheduler.plan_admission_with_core_parameters(
+        None => scheduler.plan_admission_with_core_parameters_and_history(
             &incoming.spec(),
             core_parameter_defs,
             &incoming.prompt.core_parameters,
+            incoming.prompt.prefix_history.take(),
         ),
     };
     let Ok(plan) = plan else {
@@ -3142,18 +3155,21 @@ fn admit_with_checkpoint_accounting(
     spec: RequestSpec,
     core_parameter_defs: &[crate::model::contract::CoreParameter],
     core_parameters: &crate::model::CoreParameters,
+    prefix_history: Option<crate::cache::PrefixHistory>,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
 ) -> Result<RequestHandle> {
-    let plan = scheduler.plan_admission_with_core_parameters(
+    let plan = scheduler.plan_admission_with_core_parameters_and_history(
         &spec,
         core_parameter_defs,
         core_parameters,
+        prefix_history,
     )?;
     Ok(scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?.handle)
 }
 
 /// Plan the admission, look the history up in the host store above the GPU
 /// checkpoint, and start a restore when the transfer beats recomputation.
+#[allow(clippy::too_many_arguments)]
 fn admit_with_host_store(
     scheduler: &mut RequestScheduler,
     store: &mut dyn flare_selene::HostStore,
@@ -3161,6 +3177,7 @@ fn admit_with_host_store(
     spec: RequestSpec,
     core_parameter_defs: &[crate::model::contract::CoreParameter],
     core_parameters: &crate::model::CoreParameters,
+    prefix_history: Option<crate::cache::PrefixHistory>,
     queued_plan: Option<&crate::scheduler::AdmissionPlan>,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
     prefill_rate: f64,
@@ -3169,10 +3186,11 @@ fn admit_with_host_store(
 ) -> Result<(RequestHandle, Option<crate::offload::LookupOutcome>)> {
     let plan = match queued_plan {
         Some(plan) => scheduler.refresh_admission_plan(plan)?,
-        None => scheduler.plan_admission_with_core_parameters(
+        None => scheduler.plan_admission_with_core_parameters_and_history(
             &spec,
             core_parameter_defs,
             core_parameters,
+            prefix_history,
         )?,
     };
     let reused = (plan.resident_tokens() != 0)
@@ -3226,6 +3244,7 @@ fn admit_with_host_store(
                     spec,
                     core_parameter_defs,
                     core_parameters,
+                    None,
                     accounting.clone(),
                 )?;
                 scheduler.record_host_lookup();
@@ -3248,6 +3267,7 @@ fn admit_with_host_store(
                 spec,
                 core_parameter_defs,
                 core_parameters,
+                None,
                 Some(admitted_accounting),
             )
             .map(|handle| (handle, Some(LookupOutcome::EnqueueRejected)));
@@ -3604,6 +3624,7 @@ mod tests {
                 },
                 conditioned_inputs: vec![],
                 conditioning: vec![],
+                prefix_history: None,
                 sampling: SamplingParameters::default(),
                 core_parameters: Default::default(),
                 max_new_tokens: 10,

@@ -102,8 +102,17 @@ pub struct Snapshot {
     pub replay_readiness_samples: u64,
     /// Tokens covered by checkpoints returned from GPU prefix lookups.
     pub reused_tokens: u64,
+    /// Prompt tokens queried against the prefix cache at model admission.
+    #[serde(default)]
+    pub cache_query_tokens: u64,
     /// KV pages owned by immutable checkpoints.
     pub cached_pages: u64,
+    /// KV pages and shared snapshot-backing pages reclaimable by evicting unpinned checkpoints.
+    #[serde(default)]
+    pub evictable_kv_pages: u64,
+    /// Non-evictable KV pages held by live requests, pinned checkpoints, or pending GPU retirement.
+    #[serde(default)]
+    pub active_kv_pages: u64,
     /// KV pages reusable after completed GPU fences.
     pub free_pages: u64,
     /// Pages in the per-rank KV pool.
@@ -247,6 +256,7 @@ pub(super) struct Metrics {
     mixed_grammar_decode_steps: AtomicU64,
     constrained_max_inflight: AtomicU64,
     cache_lookups: AtomicU64,
+    cache_query_tokens: AtomicU64,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
     reused_tokens: AtomicU64,
@@ -269,6 +279,7 @@ pub(super) struct Metrics {
     snapshot_backing_pages: AtomicU64,
     cached_checkpoints: AtomicU64,
     cached_pages: AtomicU64,
+    evictable_kv_pages: AtomicU64,
     pub pending: AtomicU64,
     host_lookups: AtomicU64,
     host_hits: AtomicU64,
@@ -360,6 +371,12 @@ impl Metrics {
     }
 
     pub fn snapshot(&self, learned_drafter: bool) -> Snapshot {
+        let free_pages = self.free_pages.load(Ordering::Relaxed);
+        let evictable_kv_pages = self.evictable_kv_pages.load(Ordering::Relaxed);
+        let active_kv_pages = self
+            .total_pages
+            .saturating_sub(free_pages)
+            .saturating_sub(evictable_kv_pages);
         let mut snapshot = Snapshot {
             draft_steps: if learned_drafter { self.learned_draft_steps.load(Ordering::Relaxed) } else { 0 },
             prefill_tokens: self.prefill_tokens.load(Ordering::Relaxed),
@@ -377,8 +394,11 @@ impl Metrics {
             replay_readiness_wait_ns: self.replay_readiness_wait_ns.load(Ordering::Relaxed),
             replay_readiness_samples: self.replay_readiness_samples.load(Ordering::Relaxed),
             reused_tokens: self.reused_tokens.load(Ordering::Relaxed),
+            cache_query_tokens: self.cache_query_tokens.load(Ordering::Relaxed),
             cached_pages: self.cached_pages.load(Ordering::Relaxed),
-            free_pages: self.free_pages.load(Ordering::Relaxed),
+            evictable_kv_pages,
+            active_kv_pages,
+            free_pages,
             total_pages: self.total_pages,
             page_tokens: self.page_tokens,
             host_hits: self.host_hits.load(Ordering::Relaxed),
@@ -503,6 +523,7 @@ impl Metrics {
         }
         for (target, value) in [
             (&self.cache_lookups, stats.cache_lookups),
+            (&self.cache_query_tokens, stats.cache_query_tokens),
             (&self.cache_hits, stats.cache_hits),
             (&self.cache_misses, stats.cache_lookups - stats.cache_hits),
             (&self.reused_tokens, stats.reused_tokens),
@@ -531,6 +552,7 @@ impl Metrics {
             ),
             (&self.cached_checkpoints, stats.cached_checkpoints as u64),
             (&self.cached_pages, stats.cached_pages as u64),
+            (&self.evictable_kv_pages, stats.evictable_kv_pages as u64),
         ] {
             target.store(value, Ordering::Relaxed);
         }
@@ -1134,6 +1156,11 @@ impl Metrics {
                 &self.cache_lookups,
             ),
             (
+                "cache_query_tokens_total",
+                "Prompt tokens queried against the prefix cache at model admission.",
+                &self.cache_query_tokens,
+            ),
+            (
                 "cache_hits_total",
                 "Prefix lookups returning a GPU-ready checkpoint.",
                 &self.cache_hits,
@@ -1327,6 +1354,11 @@ impl Metrics {
                 &self.cached_pages,
             ),
             (
+                "evictable_kv_pages",
+                "KV pages and shared snapshot-backing pages reclaimable by evicting unpinned checkpoints.",
+                &self.evictable_kv_pages,
+            ),
+            (
                 "pending_requests",
                 "Requests waiting inside the model scheduler, excluding its ingress channel.",
                 &self.pending,
@@ -1405,11 +1437,22 @@ impl Metrics {
                 value.load(Ordering::Relaxed),
             );
         }
+        let free_pages = self.free_pages.load(Ordering::Relaxed);
+        let evictable_pages = self.evictable_kv_pages.load(Ordering::Relaxed);
+        let active_pages = self
+            .total_pages
+            .saturating_sub(free_pages)
+            .saturating_sub(evictable_pages);
         for (name, help, value) in [
             (
                 "total_kv_pages",
                 "Total pages in the per-rank KV pool before checkpoint retention.",
                 self.total_pages,
+            ),
+            (
+                "active_kv_pages",
+                "Non-evictable KV pages held by live requests, pinned checkpoints, or pending GPU retirement.",
+                active_pages,
             ),
             (
                 "kv_page_tokens",
@@ -1429,9 +1472,7 @@ impl Metrics {
             (
                 "free_kv_tokens",
                 "Logical token capacity of KV pages reusable after completed GPU fences.",
-                self.free_pages
-                    .load(Ordering::Relaxed)
-                    .saturating_mul(self.page_tokens),
+                free_pages.saturating_mul(self.page_tokens),
             ),
             (
                 "cached_kv_tokens",
@@ -2027,4 +2068,57 @@ fn decode_step_counters_accumulate_and_round_trip_through_snapshot() {
     let text = metrics.render();
     assert!(text.lines().any(|line| line == "flare_decode_step_nanoseconds_total 4200"));
     assert!(text.lines().any(|line| line == "flare_decode_tokens_total 5"));
+}
+
+#[cfg(test)]
+#[test]
+fn evictable_and_active_kv_pages_and_query_tokens_round_trip_in_prometheus_and_json() {
+    let metrics = Metrics::new(100, 64, 0, 16);
+    metrics.scheduler(SchedulerStats {
+        cache_lookups: 3,
+        cache_query_tokens: 4_096,
+        cache_hits: 2,
+        reused_tokens: 3_072,
+        free_pages: 20,
+        cached_pages: 55,
+        evictable_kv_pages: 50,
+        ..Default::default()
+    });
+    let snapshot = metrics.snapshot(false);
+    assert_eq!(snapshot.cache_query_tokens, 4_096);
+    assert_eq!(snapshot.evictable_kv_pages, 50);
+    assert_eq!(snapshot.active_kv_pages, 30);
+
+    let json = snapshot.json(false);
+    assert_eq!(json["cache_query_tokens"], 4_096);
+    assert_eq!(json["evictable_kv_pages"], 50);
+    assert_eq!(json["active_kv_pages"], 30);
+    assert_eq!(serde_json::from_value::<Snapshot>(json).unwrap(), snapshot);
+
+    let legacy: Snapshot = serde_json::from_str(r#"{"total_pages":100,"free_pages":20}"#).unwrap();
+    assert_eq!(legacy.cache_query_tokens, 0);
+    assert_eq!(legacy.evictable_kv_pages, 0);
+    assert_eq!(legacy.active_kv_pages, 0);
+
+    let text = metrics.render();
+    for line in [
+        "flare_cache_query_tokens_total 4096",
+        "flare_evictable_kv_pages 50",
+        "flare_active_kv_pages 30",
+    ] {
+        assert!(text.lines().any(|value| value == line), "missing {line}");
+    }
+
+    metrics.scheduler(SchedulerStats {
+        free_pages: 70,
+        evictable_kv_pages: 45,
+        ..Default::default()
+    });
+    assert_eq!(metrics.snapshot(false).active_kv_pages, 0);
+    assert!(
+        metrics
+            .render()
+            .lines()
+            .any(|value| value == "flare_active_kv_pages 0")
+    );
 }

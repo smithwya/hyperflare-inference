@@ -424,6 +424,25 @@ pub(super) fn prepare_validated_inference(
                 .cloned()
         })
         .flatten();
+    let prefix_history = if !count_only
+        && opts.prompt_logprobs.is_none()
+        && conditioned_inputs.is_empty()
+        && conditioning.is_empty()
+        && max_new_tokens > 0
+    {
+        let mut history = crate::cache::PrefixHistory::with_core_parameters(
+            config.identity,
+            config
+                .contract
+                .core_parameters
+                .iter()
+                .map(|parameter| (parameter.name.as_str(), core_parameters[parameter.name.as_str()])),
+        );
+        history.append(&tokens, &[])?;
+        Some(history)
+    } else {
+        None
+    };
     Ok(PreparedInference {
         prompt: Prompt {
             tokens,
@@ -431,6 +450,7 @@ pub(super) fn prepare_validated_inference(
             data,
             conditioned_inputs,
             conditioning,
+            prefix_history,
             sampling,
             core_parameters,
             max_new_tokens,

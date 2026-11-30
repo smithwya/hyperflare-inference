@@ -33,6 +33,22 @@ pub struct PrefixHistory {
     events: Vec<ConditioningEvent>,
 }
 
+fn root_digest<'a>(
+    identity: [u8; 32],
+    parameters: impl IntoIterator<Item = (&'a str, f32)>,
+) -> [u8; 16] {
+    let mut hash = Blake2b::<U16>::new();
+    hash.update(b"flare-prefix-root-v1\0");
+    hash.update(identity);
+    for (name, value) in parameters {
+        let value = crate::model::contract::canonical_core_parameter(value);
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(value.to_bits().to_le_bytes());
+    }
+    hash.finalize().into()
+}
+
 impl PrefixHistory {
     pub fn new(identity: [u8; 32]) -> Self {
         Self::with_core_parameters(identity, std::iter::empty::<(&str, f32)>())
@@ -42,20 +58,11 @@ impl PrefixHistory {
         identity: [u8; 32],
         parameters: impl IntoIterator<Item = (&'a str, f32)>,
     ) -> Self {
-        let mut hash = Blake2b::<U16>::new();
-        hash.update(b"flare-prefix-root-v1\0");
-        hash.update(identity);
-        for (name, value) in parameters {
-            let value = crate::model::contract::canonical_core_parameter(value);
-            hash.update((name.len() as u64).to_le_bytes());
-            hash.update(name.as_bytes());
-            hash.update(value.to_bits().to_le_bytes());
-        }
         Self {
             identity,
             boundaries: vec![PrefixKey {
                 consumed_tokens: 0,
-                digest: hash.finalize().into(),
+                digest: root_digest(identity, parameters),
             }],
             tail: Vec::with_capacity(HASH_BLOCK_TOKENS),
             tail_events: Vec::new(),
@@ -66,6 +73,33 @@ impl PrefixHistory {
 
     pub fn identity(&self) -> [u8; 32] {
         self.identity
+    }
+
+    pub fn matches(
+        &self,
+        identity: [u8; 32],
+        tokens: &[u32],
+        events: &[ConditioningEvent],
+    ) -> bool {
+        self.matches_with_core_parameters(
+            identity,
+            std::iter::empty::<(&str, f32)>(),
+            tokens,
+            events,
+        )
+    }
+
+    pub fn matches_with_core_parameters<'a>(
+        &self,
+        identity: [u8; 32],
+        parameters: impl IntoIterator<Item = (&'a str, f32)>,
+        tokens: &[u32],
+        events: &[ConditioningEvent],
+    ) -> bool {
+        self.identity == identity
+            && self.boundaries[0].digest == root_digest(identity, parameters)
+            && self.tokens == tokens
+            && self.events == events
     }
 
     pub fn token_count(&self) -> u64 {

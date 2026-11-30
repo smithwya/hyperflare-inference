@@ -203,6 +203,7 @@ impl Fixture {
             data,
             conditioned_inputs: vec![],
             conditioning: vec![],
+            prefix_history: None,
             sampling: SamplingParameters::default(),
             core_parameters: Default::default(),
             max_new_tokens: limit,
@@ -8381,4 +8382,111 @@ async fn metrics_endpoint_exposes_model_info_and_cumulative_latency_and_decode_c
     assert!(payload["first_response_nanoseconds_total"].as_u64().unwrap() >= 12_000_000);
     assert_eq!(payload["decode_step_nanoseconds_total"], 4_200_000);
     assert_eq!(payload["decode_tokens_total"], 6);
+}
+
+#[tokio::test]
+async fn frontend_precomputed_prefix_history_admits_into_worker_and_exports_kv_and_query_metrics() {
+    super::super::observation::initialize_clock();
+    let mut fixture = Fixture::reasoning();
+    fixture.config.contract.vision = crate::model::VisionCapabilities::disabled();
+    fixture.metrics = Arc::new(super::super::metrics::Metrics::new(
+        fixture.config.limits.pages,
+        fixture.config.contract.cache.page_tokens,
+        0,
+        fixture.config.completion_token_capacity,
+    ));
+    let delimiters =
+        crate::model::reasoning_delimiter_tokens(&fixture.frontend, &fixture.config.contract.frontend)
+            .unwrap();
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &delimiters,
+    )
+    .unwrap();
+    let body = serde_json::json!({
+        "model": fixture.config.model_id,
+        "messages": [{"role": "user", "content": "ab"}],
+        "max_tokens": 4,
+    });
+    let decoded = super::super::protocol::decode(
+        super::super::protocol::Protocol::Chat,
+        body.clone(),
+        false,
+    )
+    .unwrap();
+    let count_only = super::super::request::prepare_validated_inference(
+        &fixture.frontend,
+        None,
+        &compiler,
+        &fixture.config,
+        &decoded.request,
+        0,
+        true,
+        None,
+    )
+    .unwrap();
+    assert!(count_only.prompt.prefix_history.is_none());
+
+    let prepared = super::super::request::prepare_validated_inference(
+        &fixture.frontend,
+        None,
+        &compiler,
+        &fixture.config,
+        &decoded.request,
+        0,
+        false,
+        None,
+    )
+    .unwrap();
+    let prompt_len = prepared.prompt.tokens.len();
+    let precomputed = prepared
+        .prompt
+        .prefix_history
+        .as_ref()
+        .expect("text generation request precomputes PrefixHistory");
+    assert!(precomputed.matches(fixture.config.identity, &prepared.prompt.tokens, &[]));
+
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let (mut incoming, _gen) = fixture.incoming(prepared.prompt.tokens.clone(), 4);
+    incoming.prompt = prepared.prompt;
+    sender.send(vec![incoming]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    worker.metrics.scheduler(worker.scheduler.stats());
+
+    let snap = worker.metrics.snapshot(false);
+    assert_eq!(snap.cache_query_tokens, prompt_len as u64);
+    assert_eq!(snap.evictable_kv_pages, 0);
+    assert!(snap.active_kv_pages > 0);
+    assert_eq!(snap.active_kv_pages + snap.free_pages, snap.total_pages);
+
+    let (http_tx, _http_rx) = mpsc::sync_channel(2);
+    let state = http_state(http_tx, None);
+    state.model.metrics().scheduler(crate::scheduler::SchedulerStats {
+        cache_lookups: 2,
+        cache_query_tokens: 256,
+        free_pages: 6,
+        cached_pages: 4,
+        evictable_kv_pages: 4,
+        ..Default::default()
+    });
+    let prom = super::super::render_metrics_response(&state, None, None);
+    let prom_bytes = axum::body::to_bytes(prom.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let prom_text = std::str::from_utf8(&prom_bytes).unwrap();
+    assert!(prom_text.contains("flare_cache_query_tokens_total 256\n"));
+    assert!(prom_text.contains("flare_evictable_kv_pages 4\n"));
+    assert!(prom_text.contains("flare_active_kv_pages "));
+
+    let json_resp = super::super::render_metrics_response(&state, Some("format=json"), None);
+    let json_bytes = axum::body::to_bytes(json_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+    assert_eq!(payload["cache_query_tokens"], 256);
+    assert_eq!(payload["evictable_kv_pages"], 4);
+    assert!(payload["active_kv_pages"].is_u64());
 }
