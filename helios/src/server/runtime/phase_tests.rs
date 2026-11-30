@@ -8346,3 +8346,39 @@ fn worker_admit_rejects_expired_pending_entries_with_503_before_prefill() {
         Err(async_mpsc::error::TryRecvError::Empty)
     ));
 }
+
+#[tokio::test]
+async fn metrics_endpoint_exposes_model_info_and_cumulative_latency_and_decode_counters() {
+    let (sender, _receiver) = mpsc::sync_channel(2);
+    let mut state = http_state(sender, None);
+    Arc::get_mut(&mut state).unwrap().response_model = "org/qwen\"model".into();
+    let mut first = state
+        .first_response
+        .observe(std::time::Instant::now() - std::time::Duration::from_millis(12));
+    first.output();
+    state.model.metrics().decode_step_completed(4_200_000, 6);
+
+    let prom = super::super::render_metrics_response(&state, None, None);
+    assert_eq!(prom.status(), axum::http::StatusCode::OK);
+    let prom_bytes = axum::body::to_bytes(prom.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let prom_text = std::str::from_utf8(&prom_bytes).unwrap();
+    assert!(prom_text.contains("flare_model_info{model_id=\"org/qwen\\\"model\"} 1\n"));
+    assert!(prom_text.contains("flare_first_response_count_total 1\n"));
+    assert!(prom_text.contains("flare_first_response_nanoseconds_total "));
+    assert!(prom_text.contains("flare_decode_step_nanoseconds_total 4200000\n"));
+    assert!(prom_text.contains("flare_decode_tokens_total 6\n"));
+
+    let json_resp = super::super::render_metrics_response(&state, Some("format=json"), None);
+    assert_eq!(json_resp.status(), axum::http::StatusCode::OK);
+    let json_bytes = axum::body::to_bytes(json_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+    assert_eq!(payload["model_id"], "org/qwen\"model");
+    assert_eq!(payload["first_response_count_total"], 1);
+    assert!(payload["first_response_nanoseconds_total"].as_u64().unwrap() >= 12_000_000);
+    assert_eq!(payload["decode_step_nanoseconds_total"], 4_200_000);
+    assert_eq!(payload["decode_tokens_total"], 6);
+}

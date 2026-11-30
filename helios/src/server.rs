@@ -645,9 +645,17 @@ fn worker_telemetry_response(
     }
 }
 async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderMap) -> Response {
-    let first_response = state.first_response.snapshot();
     let accept = headers.get(header::ACCEPT).and_then(|value| value.to_str().ok());
-    let format = match metrics::Format::negotiate(uri.query(), accept) {
+    render_metrics_response(&state, uri.query(), accept)
+}
+
+fn render_metrics_response(
+    state: &HttpState,
+    query: Option<&str>,
+    accept: Option<&str>,
+) -> Response {
+    let first_response = state.first_response.snapshot();
+    let format = match metrics::Format::negotiate(query, accept) {
         Ok(format) => format,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
@@ -660,7 +668,16 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
         let snapshot = state.model.metrics().snapshot(learned_drafter);
         let mut value = snapshot.json(learned_drafter);
         if let Some(object) = value.as_object_mut() {
+            object.insert("model_id".into(), state.response_model.clone().into());
             object.insert("first_response".into(), serde_json::to_value(first_response).unwrap());
+            object.insert(
+                "first_response_nanoseconds_total".into(),
+                first_response.total_nanoseconds.into(),
+            );
+            object.insert(
+                "first_response_count_total".into(),
+                first_response.total_count.into(),
+            );
             for (name, _, _, count) in input_metrics {
                 object.insert(name.into(), count.into());
             }
@@ -671,6 +688,30 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
         return ([(header::VARY, "accept")], Json(value)).into_response();
     }
     let mut text = state.model.metrics().render();
+    {
+        use std::fmt::Write;
+        let escaped_model = metrics::escape_prometheus_label(&state.response_model);
+        let _ = writeln!(
+            text,
+            "# HELP flare_model_info Served model identifier.\n\
+             # TYPE flare_model_info gauge\n\
+             flare_model_info{{model_id=\"{escaped_model}\"}} 1"
+        );
+    }
+    for (name, help, value) in [
+        (
+            "first_response_nanoseconds_total",
+            "Cumulative server-side nanoseconds from HTTP admission to first offered answer or reasoning text.",
+            first_response.total_nanoseconds,
+        ),
+        (
+            "first_response_count_total",
+            "Total requests that offered answer or reasoning text.",
+            first_response.total_count,
+        ),
+    ] {
+        metrics::metric(&mut text, name, "counter", help, value);
+    }
     for (name, help, value) in [
         ("first_response_samples", "Retained eligible server-side first-response samples in the rolling window.", first_response.samples),
         ("first_response_window_seconds", "Retention window for first-response observations.", first_response.window_seconds),

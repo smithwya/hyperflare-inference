@@ -1866,10 +1866,14 @@ impl<'a> Worker<'a> {
                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
             )?
         };
+        let step_gpu_ns = completion.timing.gpu_ns.into_iter().flatten().max().unwrap_or(0);
         self.metrics
             .progress(prefill, generated.len(), accepted, draft_rounds,
                 verification_drafts, verification_rounds);
         self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
+        if matches!(kind, GraphKind::Decode | GraphKind::Speculative) {
+            self.metrics.decode_step_completed(step_gpu_ns, generated.len());
+        }
         if prefill > 0 && self.store.is_some() {
             self.observe_prefill_rate(completion.fence, prefill);
         }
@@ -1888,7 +1892,7 @@ impl<'a> Worker<'a> {
             self.metrics.speculative_completed(
                 measured_step.batch_capacity, measured_step.token_capacity,
                 measured_step.draft_tokens,
-                completion.timing.gpu_ns.into_iter().flatten().max().unwrap_or(0),
+                step_gpu_ns,
                 &completion.records,
             );
         }

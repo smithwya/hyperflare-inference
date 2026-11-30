@@ -126,6 +126,12 @@ pub struct Snapshot {
     /// when it declares none. Times verification steps per second, the weight bandwidth consumed.
     #[serde(default)]
     pub decode_weight_bytes: u64,
+    /// Cumulative maximum rank-local CUDA duration of completed pure decode and speculative steps.
+    #[serde(default)]
+    pub decode_step_nanoseconds_total: u64,
+    /// Committed generated tokens produced by completed pure decode and speculative steps.
+    #[serde(default)]
+    pub decode_tokens_total: u64,
 }
 
 impl Snapshot {
@@ -230,6 +236,8 @@ pub(super) struct Metrics {
     pub cancelled: AtomicU64,
     pub failed: AtomicU64,
     replay_gpu_ns: AtomicU64,
+    decode_step_ns: AtomicU64,
+    decode_tokens: AtomicU64,
     replay_readiness_wait_ns: AtomicU64,
     replay_readiness_samples: AtomicU64,
     launches: [AtomicU64; 9],
@@ -380,6 +388,8 @@ impl Metrics {
             host_bytes_out: self.host_bytes_out.load(Ordering::Relaxed),
             host_bytes_in: self.host_bytes_in.load(Ordering::Relaxed),
             decode_weight_bytes: self.decode_weight_bytes,
+            decode_step_nanoseconds_total: self.decode_step_ns.load(Ordering::Relaxed),
+            decode_tokens_total: self.decode_tokens.load(Ordering::Relaxed),
             ..Snapshot::default()
         };
         for widths in &self.speculative {
@@ -425,6 +435,16 @@ impl Metrics {
             _ => return,
         };
         self.sampling_launches[sampling_index].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn decode_step_completed(&self, elapsed_ns: u64, committed_tokens: usize) {
+        if elapsed_ns != 0 {
+            self.decode_step_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        }
+        if committed_tokens != 0 {
+            self.decode_tokens
+                .fetch_add(committed_tokens as u64, Ordering::Relaxed);
+        }
     }
 
     pub fn speculative_completed(
@@ -1049,6 +1069,16 @@ impl Metrics {
                 &self.generated_tokens,
             ),
             (
+                "decode_step_nanoseconds_total",
+                "Cumulative maximum rank-local CUDA duration of completed pure decode and speculative verification steps.",
+                &self.decode_step_ns,
+            ),
+            (
+                "decode_tokens_total",
+                "Committed generated tokens produced by completed pure decode and speculative verification steps.",
+                &self.decode_tokens,
+            ),
+            (
                 "accepted_draft_tokens_total",
                 "Accepted draft tokens from progressing live request rounds, excluding the bonus token.",
                 &self.accepted_drafts,
@@ -1424,7 +1454,7 @@ pub(super) fn metric(text: &mut String, name: &str, kind: &str, help: &str, valu
     );
 }
 
-fn escape_prometheus_label(value: &str) -> String {
+pub(super) fn escape_prometheus_label(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -1979,4 +2009,22 @@ fn core_capacity_sizes_metrics_to_declared_draft_depth() {
         assert_eq!(metrics.draft_sources.len(), drafts);
         assert_eq!(metrics.draft_sources[drafts - 1][1].load(Ordering::Relaxed), 1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn decode_step_counters_accumulate_and_round_trip_through_snapshot() {
+    let metrics = Metrics::new(0, 0, 0, 16);
+    metrics.decode_step_completed(2_500, 3);
+    metrics.decode_step_completed(0, 0);
+    metrics.decode_step_completed(1_700, 2);
+    let snap = metrics.snapshot(false);
+    assert_eq!(snap.decode_step_nanoseconds_total, 4_200);
+    assert_eq!(snap.decode_tokens_total, 5);
+    let roundtrip: Snapshot = serde_json::from_value(snap.json(false)).unwrap();
+    assert_eq!(roundtrip.decode_step_nanoseconds_total, 4_200);
+    assert_eq!(roundtrip.decode_tokens_total, 5);
+    let text = metrics.render();
+    assert!(text.lines().any(|line| line == "flare_decode_step_nanoseconds_total 4200"));
+    assert!(text.lines().any(|line| line == "flare_decode_tokens_total 5"));
 }

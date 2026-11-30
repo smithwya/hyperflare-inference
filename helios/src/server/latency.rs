@@ -3,7 +3,10 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 const WINDOW: Duration = Duration::from_secs(60);
@@ -24,6 +27,12 @@ pub struct FirstResponseSnapshot {
     pub capacity: usize,
     /// Eligible samples were evicted before their window expired.
     pub truncated: bool,
+    /// Cumulative nanoseconds across all recorded first-response observations since server start.
+    #[serde(default)]
+    pub total_nanoseconds: u64,
+    /// Cumulative count of recorded first-response observations since server start.
+    #[serde(default)]
+    pub total_count: u64,
 }
 #[derive(Default)]
 struct Samples {
@@ -31,7 +40,11 @@ struct Samples {
     dropped_at: Option<Instant>,
 }
 #[derive(Default)]
-pub(super) struct FirstResponseSamples(Mutex<Samples>);
+pub(super) struct FirstResponseSamples {
+    inner: Mutex<Samples>,
+    total_ns: AtomicU64,
+    total_count: AtomicU64,
+}
 impl Samples {
     fn expire(&mut self, now: Instant) {
         while self
@@ -66,8 +79,10 @@ impl FirstResponseSamples {
         }
     }
     pub(super) fn snapshot(&self) -> FirstResponseSnapshot {
+        let total_nanoseconds = self.total_ns.load(Ordering::Relaxed);
+        let total_count = self.total_count.load(Ordering::Relaxed);
         let (mut seconds, truncated) = {
-            let mut samples = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut samples = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             samples.expire(Instant::now());
             (
                 samples
@@ -93,6 +108,8 @@ impl FirstResponseSamples {
             window_seconds: WINDOW.as_secs(),
             capacity: CAPACITY,
             truncated,
+            total_nanoseconds,
+            total_count,
         }
     }
 }
@@ -104,8 +121,15 @@ pub(super) struct FirstResponse {
 impl FirstResponse {
     pub(super) fn output(&mut self) {
         if !self.recorded {
-            let mut samples = self.samples.0.lock().unwrap_or_else(|e| e.into_inner());
-            samples.record(self.started, Instant::now());
+            let now = Instant::now();
+            let elapsed_ns = now
+                .saturating_duration_since(self.started)
+                .as_nanos()
+                .min(u64::MAX as u128) as u64;
+            self.samples.total_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+            self.samples.total_count.fetch_add(1, Ordering::Relaxed);
+            let mut samples = self.samples.inner.lock().unwrap_or_else(|e| e.into_inner());
+            samples.record(self.started, now);
             self.recorded = true;
         }
     }
@@ -174,15 +198,17 @@ mod tests {
         let empty = samples.snapshot();
         assert_eq!(empty.median_seconds, None);
         assert_eq!(empty.samples, 0);
+        assert_eq!(empty.total_count, 0);
+        assert_eq!(empty.total_nanoseconds, 0);
         let now = Instant::now();
         {
-            let mut values = samples.0.lock().unwrap();
+            let mut values = samples.inner.lock().unwrap();
             for seconds in [4, 1, 2, 3] {
                 values.values.push_back((now, Duration::from_secs(seconds)));
             }
         }
         assert_eq!(samples.snapshot().median_seconds, Some(2.5));
-        samples.0.lock().unwrap().expire(now + WINDOW);
+        samples.inner.lock().unwrap().expire(now + WINDOW);
         assert_eq!(samples.snapshot().median_seconds, None);
     }
 
@@ -191,7 +217,7 @@ mod tests {
         let samples = FirstResponseSamples::default();
         let now = Instant::now();
         {
-            let mut values = samples.0.lock().unwrap();
+            let mut values = samples.inner.lock().unwrap();
             for _ in 0..=CAPACITY {
                 values.record(now, now);
             }
@@ -200,7 +226,7 @@ mod tests {
         assert_eq!(snapshot.samples, CAPACITY as u64);
         assert_eq!(snapshot.window_seconds, 60);
         assert!(snapshot.truncated);
-        samples.0.lock().unwrap().expire(now + WINDOW);
+        samples.inner.lock().unwrap().expire(now + WINDOW);
         let expired = samples.snapshot();
         assert_eq!(expired.samples, 0);
         assert!(!expired.truncated);
@@ -211,11 +237,21 @@ mod tests {
         let samples = Arc::new(FirstResponseSamples::default());
         drop(samples.observe(Instant::now()));
         assert_eq!(samples.snapshot().samples, 0);
-        let mut response = samples.observe(Instant::now());
+        assert_eq!(samples.snapshot().total_count, 0);
+        let started = Instant::now() - Duration::from_millis(15);
+        let mut response = samples.observe(started);
         response.output();
         response.output();
-        assert_eq!(samples.snapshot().samples, 1);
-        assert!(samples.snapshot().median_seconds.is_some());
+        let snap = samples.snapshot();
+        assert_eq!(snap.samples, 1);
+        assert_eq!(snap.total_count, 1);
+        assert!(snap.total_nanoseconds >= 15_000_000);
+        assert!(snap.median_seconds.is_some());
+        samples.inner.lock().unwrap().expire(Instant::now() + WINDOW);
+        let after_expiry = samples.snapshot();
+        assert_eq!(after_expiry.samples, 0);
+        assert_eq!(after_expiry.total_count, 1);
+        assert_eq!(after_expiry.total_nanoseconds, snap.total_nanoseconds);
     }
 
     #[test]
