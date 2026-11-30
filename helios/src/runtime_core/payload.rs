@@ -135,9 +135,9 @@ pub(super) trait Files: Sync {
     ) -> crate::Result<Box<dyn std::io::Read + 'a>>;
 }
 
-const CHUNK: usize = 4 << 20;
+const CHUNK: usize = 16 << 20;
 const MAX_RECORD: usize = 1 << 20;
-const SLOTS: usize = 4;
+const SLOTS: usize = 8;
 pub(super) const READERS: usize = 4;
 const BLOCK: usize = 4096;
 

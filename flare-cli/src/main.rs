@@ -672,15 +672,21 @@ fn serve(
     }
     progress.finish_animation();
     let advertisement = advertised(&server, advertise);
-    if let Err(error) = server.start_dashboard() {
-        eprintln!("Could not start dashboard: {error}");
-    }
-    while !STOP.load(Ordering::Relaxed) && server.wait(Duration::from_millis(250)) {}
+    let dashboard = match server.start_dashboard() {
+        Ok(started) => started,
+        Err(error) => {
+            eprintln!("Could not start dashboard: {error}");
+            false
+        }
+    };
+    while !STOP.load(Ordering::Relaxed) && server.wait(Duration::from_millis(20)) {}
     // Clients stop discovering the endpoint before its listener closes.
     drop(advertisement);
     server.stop_dashboard();
-    // Allow the terminal multiplexer to finish restoring the main screen.
-    std::thread::sleep(Duration::from_millis(50));
+    if dashboard {
+        // Allow the terminal multiplexer to finish restoring the main screen.
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let phase = progress.phase("Shut down server", None);
     let shutdown = server.close();
     if !shutdown.drained {
@@ -740,14 +746,20 @@ fn serve_local(
     }
     progress.finish_animation();
     let advertisement = advertised(server, advertise);
-    if let Err(error) = server.start_dashboard() {
-        eprintln!("Could not start dashboard: {error}");
-    }
-    while !STOP.load(Ordering::Relaxed) && server.wait(Duration::from_millis(250)) {}
+    let dashboard = match server.start_dashboard() {
+        Ok(started) => started,
+        Err(error) => {
+            eprintln!("Could not start dashboard: {error}");
+            false
+        }
+    };
+    while !STOP.load(Ordering::Relaxed) && server.wait(Duration::from_millis(20)) {}
     // Clients stop discovering the endpoint before its listener closes.
     drop(advertisement);
     server.stop_dashboard();
-    std::thread::sleep(Duration::from_millis(50));
+    if dashboard {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let phase = progress.phase("Shut down server", None);
     let shutdown = session.close();
     if !shutdown.drained {
