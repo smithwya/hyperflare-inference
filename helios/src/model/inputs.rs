@@ -144,7 +144,8 @@ impl UploadBatch {
     pub fn clear(&mut self) {
         self.used = 0;
     }
-    pub fn put(&mut self, name: &str, offset: usize, bytes: impl Iterator<Item = u8>) {
+
+    fn slot(&mut self, name: &str, offset: usize) -> &mut Vec<u8> {
         if self.used == self.uploads.len() {
             self.uploads.push(OwnedUpload {
                 buffer: String::new(),
@@ -157,14 +158,96 @@ impl UploadBatch {
         upload.buffer.push_str(name);
         upload.offset = offset;
         upload.bytes.clear();
-        upload.bytes.extend(bytes);
         self.used += 1;
+        &mut upload.bytes
     }
+
+    pub fn put(&mut self, name: &str, offset: usize, bytes: impl Iterator<Item = u8>) {
+        self.slot(name, offset).extend(bytes);
+    }
+
+    pub fn bytes(&mut self, name: &str, offset: usize, slice: &[u8]) {
+        self.slot(name, offset).extend_from_slice(slice);
+    }
+
+    pub fn fill(&mut self, name: &str, offset: usize, byte: u8, count: usize) {
+        self.slot(name, offset).resize(count, byte);
+    }
+
+    pub fn i32_slice(&mut self, name: &str, offset: usize, values: &[i32]) {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `i32` has no uninitialized padding; little-endian targets match wire order.
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    values.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(values),
+                )
+            };
+            self.bytes(name, offset, raw);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            self.i32(name, offset, values.iter().copied());
+        }
+    }
+
+    pub fn i64_slice(&mut self, name: &str, offset: usize, values: &[i64]) {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `i64` has no uninitialized padding; little-endian targets match wire order.
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    values.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(values),
+                )
+            };
+            self.bytes(name, offset, raw);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            self.i64(name, offset, values.iter().copied());
+        }
+    }
+
+    pub fn f32_slice(&mut self, name: &str, offset: usize, values: &[f32]) {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `f32` has no uninitialized padding; little-endian targets match wire order.
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    values.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(values),
+                )
+            };
+            self.bytes(name, offset, raw);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let dst = self.slot(name, offset);
+            dst.reserve(values.len().saturating_mul(size_of::<f32>()));
+            for &value in values {
+                dst.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+
     pub fn i32(&mut self, name: &str, offset: usize, values: impl IntoIterator<Item = i32>) {
-        self.put(name, offset, values.into_iter().flat_map(i32::to_le_bytes));
+        let iter = values.into_iter();
+        let dst = self.slot(name, offset);
+        dst.reserve(iter.size_hint().0.saturating_mul(size_of::<i32>()));
+        for value in iter {
+            dst.extend_from_slice(&value.to_le_bytes());
+        }
     }
+
     pub fn i64(&mut self, name: &str, offset: usize, values: impl IntoIterator<Item = i64>) {
-        self.put(name, offset, values.into_iter().flat_map(i64::to_le_bytes));
+        let iter = values.into_iter();
+        let dst = self.slot(name, offset);
+        dst.reserve(iter.size_hint().0.saturating_mul(size_of::<i64>()));
+        for value in iter {
+            dst.extend_from_slice(&value.to_le_bytes());
+        }
     }
     pub fn uploads(&self) -> Vec<Upload<'_>> {
         self.uploads[..self.used]
