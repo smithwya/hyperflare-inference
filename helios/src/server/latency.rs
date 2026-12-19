@@ -3,7 +3,10 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 const WINDOW: Duration = Duration::from_secs(60);
@@ -24,6 +27,12 @@ pub struct FirstResponseSnapshot {
     pub capacity: usize,
     /// Eligible samples were evicted before their window expired.
     pub truncated: bool,
+    /// Cumulative nanoseconds across all recorded first-response observations since server start.
+    #[serde(default)]
+    pub total_nanoseconds: u64,
+    /// Cumulative count of recorded first-response observations since server start.
+    #[serde(default)]
+    pub total_count: u64,
 }
 #[derive(Default)]
 struct Samples {
@@ -33,6 +42,8 @@ struct Samples {
 #[derive(Default)]
 pub(super) struct FirstResponseSamples {
     window: Mutex<Samples>,
+    total_ns: AtomicU64,
+    total_count: AtomicU64,
 }
 impl Samples {
     fn expire(&mut self, now: Instant) {
@@ -75,6 +86,8 @@ impl FirstResponseSamples {
         }
     }
     pub(super) fn snapshot(&self) -> FirstResponseSnapshot {
+        let total_nanoseconds = self.total_ns.load(Ordering::Relaxed);
+        let total_count = self.total_count.load(Ordering::Relaxed);
         let (mut seconds, truncated) = {
             let mut samples = self.window.lock().unwrap_or_else(|e| e.into_inner());
             samples.expire(Instant::now());
@@ -102,6 +115,8 @@ impl FirstResponseSamples {
             window_seconds: WINDOW.as_secs(),
             capacity: CAPACITY,
             truncated,
+            total_nanoseconds,
+            total_count,
         }
     }
 }
@@ -115,10 +130,15 @@ impl FirstResponse {
     pub(super) fn output(&mut self) {
         if !self.recorded {
             let now = Instant::now();
+            let elapsed_ns = now
+                .saturating_duration_since(self.started)
+                .as_nanos()
+                .min(u64::MAX as u128) as u64;
+            self.samples.total_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+            self.samples.total_count.fetch_add(1, Ordering::Relaxed);
             let mut samples = self.samples.window.lock().unwrap_or_else(|e| e.into_inner());
             samples.record(self.started, now);
-            self.metrics
-                .first_response(now.saturating_duration_since(self.started).as_nanos() as u64);
+            self.metrics.first_response(elapsed_ns);
             self.recorded = true;
         }
     }
@@ -187,6 +207,8 @@ mod tests {
         let empty = samples.snapshot();
         assert_eq!(empty.median_seconds, None);
         assert_eq!(empty.samples, 0);
+        assert_eq!(empty.total_count, 0);
+        assert_eq!(empty.total_nanoseconds, 0);
         let now = Instant::now();
         {
             let mut values = samples.window.lock().unwrap();
@@ -225,14 +247,24 @@ mod tests {
         let metrics = Arc::new(super::super::metrics::Metrics::default());
         drop(samples.observe(Instant::now(), metrics.clone()));
         assert_eq!(samples.snapshot().samples, 0);
-        let mut response = samples.observe(Instant::now(), metrics.clone());
+        assert_eq!(samples.snapshot().total_count, 0);
+        let started = Instant::now() - Duration::from_millis(15);
+        let mut response = samples.observe(started, metrics.clone());
         response.output();
         response.output();
-        assert_eq!(samples.snapshot().samples, 1);
-        assert!(samples.snapshot().median_seconds.is_some());
+        let snap = samples.snapshot();
+        assert_eq!(snap.samples, 1);
+        assert_eq!(snap.total_count, 1);
+        assert!(snap.total_nanoseconds >= 15_000_000);
+        assert!(snap.median_seconds.is_some());
         assert!(metrics
             .render()
             .contains("\nflare_time_to_first_response_seconds_count 1\n"));
+        samples.window.lock().unwrap().expire(Instant::now() + WINDOW);
+        let after_expiry = samples.snapshot();
+        assert_eq!(after_expiry.samples, 0);
+        assert_eq!(after_expiry.total_count, 1);
+        assert_eq!(after_expiry.total_nanoseconds, snap.total_nanoseconds);
     }
 
     #[test]
