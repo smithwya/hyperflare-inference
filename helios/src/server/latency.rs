@@ -3,10 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 const WINDOW: Duration = Duration::from_secs(60);
@@ -38,12 +35,12 @@ pub struct FirstResponseSnapshot {
 struct Samples {
     values: VecDeque<(Instant, Duration)>,
     dropped_at: Option<Instant>,
+    total_ns: u64,
+    total_count: u64,
 }
 #[derive(Default)]
 pub(super) struct FirstResponseSamples {
     window: Mutex<Samples>,
-    total_ns: AtomicU64,
-    total_count: AtomicU64,
 }
 impl Samples {
     fn expire(&mut self, now: Instant) {
@@ -61,13 +58,17 @@ impl Samples {
             self.dropped_at = None;
         }
     }
-    fn record(&mut self, start: Instant, now: Instant) {
+    fn record(&mut self, start: Instant, now: Instant) -> u64 {
         self.expire(now);
         if self.values.len() == CAPACITY {
             self.dropped_at = self.values.pop_front().map(|(at, _)| at);
         }
-        self.values
-            .push_back((now, now.saturating_duration_since(start)));
+        let elapsed = now.saturating_duration_since(start);
+        let elapsed_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        self.values.push_back((now, elapsed));
+        self.total_ns = self.total_ns.saturating_add(elapsed_ns);
+        self.total_count = self.total_count.saturating_add(1);
+        elapsed_ns
     }
 }
 impl FirstResponseSamples {
@@ -86,9 +87,7 @@ impl FirstResponseSamples {
         }
     }
     pub(super) fn snapshot(&self) -> FirstResponseSnapshot {
-        let total_nanoseconds = self.total_ns.load(Ordering::Relaxed);
-        let total_count = self.total_count.load(Ordering::Relaxed);
-        let (mut seconds, truncated) = {
+        let (mut seconds, truncated, total_nanoseconds, total_count) = {
             let mut samples = self.window.lock().unwrap_or_else(|e| e.into_inner());
             samples.expire(Instant::now());
             (
@@ -98,6 +97,8 @@ impl FirstResponseSamples {
                     .map(|(_, latency)| latency.as_secs_f64())
                     .collect::<Vec<_>>(),
                 samples.dropped_at.is_some(),
+                samples.total_ns,
+                samples.total_count,
             )
         };
         seconds.sort_unstable_by(f64::total_cmp);
@@ -130,14 +131,10 @@ impl FirstResponse {
     pub(super) fn output(&mut self) {
         if !self.recorded {
             let now = Instant::now();
-            let elapsed_ns = now
-                .saturating_duration_since(self.started)
-                .as_nanos()
-                .min(u64::MAX as u128) as u64;
-            self.samples.total_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
-            self.samples.total_count.fetch_add(1, Ordering::Relaxed);
-            let mut samples = self.samples.window.lock().unwrap_or_else(|e| e.into_inner());
-            samples.record(self.started, now);
+            let elapsed_ns = {
+                let mut samples = self.samples.window.lock().unwrap_or_else(|e| e.into_inner());
+                samples.record(self.started, now)
+            };
             self.metrics.first_response(elapsed_ns);
             self.recorded = true;
         }
@@ -200,6 +197,7 @@ pub(super) fn response_text(value: &serde_json::Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn first_response_median_expires_without_inventing_zero() {
@@ -299,5 +297,57 @@ mod tests {
         assert!(!response_text(
             &json!({"choices":[{"message":{"content":""}}]})
         ));
+    }
+
+    #[test]
+    fn first_response_snapshot_never_splits_count_and_nanoseconds() {
+        let samples = Arc::new(FirstResponseSamples::default());
+        let metrics = Arc::new(super::super::metrics::Metrics::default());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let writer_samples = samples.clone();
+        let writer_metrics = metrics.clone();
+        let writer_done = done.clone();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..50_000 {
+                let mut obs = writer_samples.observe(
+                    Instant::now() - Duration::from_millis(10),
+                    writer_metrics.clone(),
+                );
+                obs.output();
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+
+        let mut prev_ns = 0u64;
+        let mut prev_cnt = 0u64;
+        while !done.load(Ordering::Acquire) {
+            let snap = samples.snapshot();
+            assert!(snap.total_nanoseconds >= prev_ns);
+            assert!(snap.total_count >= prev_cnt);
+            let d_ns = snap.total_nanoseconds - prev_ns;
+            let d_cnt = snap.total_count - prev_cnt;
+            if d_cnt > 0 {
+                assert!(
+                    d_ns >= d_cnt * 10_000_000,
+                    "split first-response scrape: d_cnt={d_cnt}, d_ns={d_ns} (prev=({prev_cnt},{prev_ns}), curr=({},{}))",
+                    snap.total_count,
+                    snap.total_nanoseconds,
+                );
+            } else {
+                assert_eq!(
+                    d_ns, 0,
+                    "split first-response scrape: d_cnt=0 with d_ns={d_ns} (prev=({prev_cnt},{prev_ns}), curr=({},{}))",
+                    snap.total_count,
+                    snap.total_nanoseconds,
+                );
+            }
+            prev_ns = snap.total_nanoseconds;
+            prev_cnt = snap.total_count;
+        }
+        writer.join().unwrap();
+        let final_snap = samples.snapshot();
+        assert_eq!(final_snap.total_count, 50_000);
+        assert!(final_snap.total_nanoseconds >= 50_000 * 10_000_000);
     }
 }
