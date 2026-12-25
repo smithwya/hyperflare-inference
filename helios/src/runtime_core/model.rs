@@ -3810,7 +3810,7 @@ fn resolve_wake_tuning_graphs(
 /// 3. Release green contexts, shared VA reservations, and CUDA contexts (rank zero last).
 ///
 /// Returns `false` without executing later phases if any rank fails to confirm drain.
-fn teardown_model_ranks<R>(
+pub(super) fn teardown_model_ranks<R>(
     ranks: &mut Vec<R>,
     mut drain_rank: impl FnMut(&mut R) -> bool,
     release_host_subsystems: impl FnOnce(&mut [R]),

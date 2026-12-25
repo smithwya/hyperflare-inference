@@ -401,6 +401,10 @@ pub struct NativeResources {
     applied_stack_limit: Option<stack_limit::AutoStackLimit>,
     shared_cache_plan: Option<cache_memory::SharedCachePlan>,
     vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
+    /// Sticky flag set when a pipelined startup graph upload cannot confirm
+    /// stream/context drain; kept visible through `drain_execution_context`
+    /// and `teardown_model_ranks` so peer resources are not released early.
+    undrained_graph_uploads: bool,
     kernel_stack: stack_limit::StackNeed,
 }
 
@@ -1673,6 +1677,7 @@ impl NativeResources {
                 applied_stack_limit: None,
                 shared_cache_plan: None,
                 vmm_sleep: None,
+                undrained_graph_uploads: false,
                 kernel_stack: stack_limit::StackNeed::Empty,
             };
             if !primary_context {
@@ -2768,7 +2773,9 @@ impl NativeResources {
                 .and_then(|execution| execution.persistent_workers.first())
                 .map(|worker| worker.graph.as_str());
             let uploaded: HashSet<_> = self.names.iter().cloned().collect();
-            for (graph_index, graph) in core.graphs.iter().enumerate() {
+            let mut queued_uploads = QueuedGraphUploads::default();
+            let upload_result: Result<()> = (|| -> Result<()> {
+                for (graph_index, graph) in core.graphs.iter().enumerate() {
                 phase.check_cancelled()?;
                 if self.completed_early_tuning_graphs.contains(&graph.name) {
                     continue;
@@ -3025,17 +3032,61 @@ impl NativeResources {
                     "cuGraphUpload",
                     (driver.graph_upload)(executable, upload_stream),
                 )?;
-                if upload_stream.is_null() {
-                    driver.check("cuCtxSynchronize", (driver.context_sync)())?;
+                if let Some(partition) = self.green_partition.as_ref() {
+                    if !upload_stream.is_null() && upload_stream == partition.worker_stream {
+                        queued_uploads.worker_stream = true;
+                    } else if !upload_stream.is_null() && upload_stream == partition.compute_stream
+                    {
+                        queued_uploads.compute_stream = true;
+                    } else {
+                        queued_uploads.primary_context = true;
+                    }
                 } else {
-                    driver.check("cuStreamSynchronize", (driver.stream_sync)(upload_stream))?;
+                    queued_uploads.primary_context = true;
                 }
-                driver.check("cuGraphDestroy", (driver.graph_destroy)(handle))?;
-                self.templates.pop();
                 phase.advance(1);
+                }
+                Ok(())
+            })();
+            let worker_stream = self
+                .green_partition
+                .as_ref()
+                .map_or(null_mut(), |p| p.worker_stream);
+            let compute_stream = self
+                .green_partition
+                .as_ref()
+                .map_or(null_mut(), |p| p.compute_stream);
+            let context = self.context;
+            let mut undrained = false;
+            let finalize_result = finalize_pipelined_graph_uploads(
+                upload_result,
+                queued_uploads,
+                &mut self.templates,
+                || {
+                    if !worker_stream.is_null() {
+                        driver.check("cuStreamSynchronize", (driver.stream_sync)(worker_stream))?;
+                    }
+                    Ok(())
+                },
+                || {
+                    if !compute_stream.is_null() {
+                        driver.check("cuStreamSynchronize", (driver.stream_sync)(compute_stream))?;
+                    }
+                    Ok(())
+                },
+                || {
+                    driver.check("cuCtxSetCurrent", (driver.context_set)(context))?;
+                    driver.check("cuCtxSynchronize", (driver.context_sync)())
+                },
+                |template| driver.check("cuGraphDestroy", (driver.graph_destroy)(template)),
+                || {
+                    undrained = true;
+                },
+            );
+            if undrained {
+                record_undrained_graph_uploads(&mut self.undrained_graph_uploads);
             }
-            driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
-            driver.check("cuCtxSynchronize", (driver.context_sync)())?;
+            finalize_result?;
             if let Some(worker) = core
                 .execution
                 .as_ref()
@@ -3944,6 +3995,55 @@ impl NativeResources {
     }
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct QueuedGraphUploads {
+    worker_stream: bool,
+    compute_stream: bool,
+    primary_context: bool,
+}
+
+impl QueuedGraphUploads {
+    fn any(self) -> bool {
+        self.worker_stream || self.compute_stream || self.primary_context
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_pipelined_graph_uploads<T: Copy>(
+    upload_result: Result<()>,
+    queued: QueuedGraphUploads,
+    templates: &mut Vec<T>,
+    sync_worker: impl FnOnce() -> Result<()>,
+    sync_compute: impl FnOnce() -> Result<()>,
+    sync_context: impl FnOnce() -> Result<()>,
+    mut destroy_template: impl FnMut(T) -> Result<()>,
+    retain_undrained: impl FnOnce(),
+) -> Result<()> {
+    if let Err(err) = upload_result {
+        if queued.any() {
+            let worker_ok = !queued.worker_stream || sync_worker().is_ok();
+            let compute_ok = !queued.compute_stream || sync_compute().is_ok();
+            let context_ok = !queued.primary_context || sync_context().is_ok();
+            if !(worker_ok && compute_ok && context_ok) {
+                retain_undrained();
+            }
+        }
+        return Err(err);
+    }
+    let worker_res = sync_worker();
+    let compute_res = sync_compute();
+    let context_res = sync_context();
+    if let Err(err) = worker_res.and(compute_res).and(context_res) {
+        retain_undrained();
+        return Err(err);
+    }
+    while let Some(&template) = templates.last() {
+        destroy_template(template)?;
+        templates.pop();
+    }
+    Ok(())
+}
+
 fn stop_rank_workers(
     stop_persistent_worker: impl FnOnce() -> Result<()>,
     stop_async_transfers: impl FnOnce() -> Result<()>,
@@ -3951,6 +4051,40 @@ fn stop_rank_workers(
     let worker_ok = stop_persistent_worker().is_ok();
     let transfers_ok = stop_async_transfers().is_ok();
     worker_ok && transfers_ok
+}
+
+fn record_undrained_graph_uploads(undrained_graph_uploads: &mut bool) {
+    *undrained_graph_uploads = true;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_rank_context(
+    context: &mut Handle,
+    undrained_graph_uploads: bool,
+    has_undrained_wake_work: bool,
+    cancel_grammar_delivery: impl FnOnce(),
+    stop_persistent_worker: impl FnOnce() -> Result<()>,
+    stop_async_transfers: impl FnOnce() -> Result<()>,
+    sync_context: impl FnOnce() -> bool,
+    retain_resources: impl FnOnce(bool),
+) -> bool {
+    let has_undrained_work = undrained_graph_uploads || has_undrained_wake_work;
+    if context.is_null() {
+        return !has_undrained_work;
+    }
+    let drained = drain_rank_execution(
+        has_undrained_work,
+        cancel_grammar_delivery,
+        stop_persistent_worker,
+        stop_async_transfers,
+        sync_context,
+    );
+    if !drained {
+        retain_resources(has_undrained_work);
+        *context = null_mut();
+        return false;
+    }
+    true
 }
 
 fn drain_rank_execution(
@@ -4041,6 +4175,10 @@ impl NativeResources {
         })
     }
 
+    fn has_undrained_work(&self) -> bool {
+        self.undrained_graph_uploads || self.has_undrained_wake_work()
+    }
+
     /// Cancel and join the rank's `flare-grammar` worker and free its pinned staging buffers
     /// while `MappedHost` mailboxes and the CUDA context remain live.
     pub(super) fn release_grammar_delivery(&mut self) {
@@ -4058,11 +4196,13 @@ impl NativeResources {
     /// or context fails to confirm drain, retaining the driver and preventing subsequent teardown
     /// phases from unmapping live memory.
     pub(super) fn drain_execution_context(&mut self) -> bool {
-        if self.context.is_null() {
-            return true;
-        }
+        let mut context = self.context;
+        let undrained_graph_uploads = self.undrained_graph_uploads;
         let has_undrained_wake_work = self.has_undrained_wake_work();
-        let drained = drain_rank_execution(
+        let mut retain_on_failure = None;
+        let drained = drain_rank_context(
+            &mut context,
+            undrained_graph_uploads,
             has_undrained_wake_work,
             || {
                 if let Some(gd) = &self.grammar_delivery {
@@ -4081,29 +4221,34 @@ impl NativeResources {
                 }
                 synced
             },
+            |retain_workers| {
+                retain_on_failure = Some(retain_workers);
+            },
         );
-        if !drained {
+        self.context = context;
+        if let Some(retain_workers) = retain_on_failure {
             std::mem::forget(self.driver.clone());
             // Retain grammar delivery on any failed drain so dropping a bare `NativeResources`
             // never frees mapped pinned staging while the CUDA context remains undrained.
             std::mem::forget(self.grammar_delivery.take());
-            if has_undrained_wake_work {
+            if retain_workers {
                 // Retain background workers and VMM state so dropping a bare `NativeResources`
-                // never stops a channel still serving an undrained wake tuning kernel.
+                // never stops a channel still serving an undrained wake or graph-upload stream.
                 std::mem::forget(std::mem::take(&mut self.async_transfers));
                 std::mem::forget(self.persistent_worker.take());
                 std::mem::forget(self.vmm_sleep.take());
             }
-            self.context = null_mut();
-            return false;
         }
-        true
+        drained
     }
 
     /// Phase 2 of teardown: destroy all graphs, modules, events, streams, and device/host
     /// mappings after every rank has drained and host offload/Engram/grammar threads have joined,
     /// while peer contexts and shared VA reservations remain alive.
     pub(super) fn destroy_execution_resources(&mut self) -> bool {
+        if self.has_undrained_work() {
+            return false;
+        }
         if self.context.is_null() {
             return true;
         }
@@ -4204,7 +4349,7 @@ impl NativeResources {
     /// Phase 3 of teardown: destroy green contexts, release VA reservations, and destroy or
     /// release this rank's CUDA context.
     pub(super) fn release_reservations_and_context(&mut self) {
-        if self.context.is_null() {
+        if self.has_undrained_work() || self.context.is_null() {
             return;
         }
         let context = std::mem::replace(&mut self.context, null_mut());
@@ -14217,5 +14362,306 @@ mod early_tuning_tests {
             vec![0u8; 64],
             reloc,
         )]));
+    }
+
+    #[test]
+    fn pipelined_graph_uploads_drain_queued_green_streams_on_cancellation_and_failure() {
+        let mut templates = vec![10usize, 20, 30];
+        let mut worker_synced = false;
+        let mut compute_synced = false;
+        let mut context_synced = false;
+        let mut destroyed = Vec::new();
+        let mut retained = false;
+
+        let err = finalize_pipelined_graph_uploads(
+            Err(invalid("startup cancelled mid-upload")),
+            QueuedGraphUploads {
+                worker_stream: true,
+                compute_stream: true,
+                primary_context: false,
+            },
+            &mut templates,
+            || {
+                worker_synced = true;
+                Ok(())
+            },
+            || {
+                compute_synced = true;
+                Ok(())
+            },
+            || {
+                context_synced = true;
+                Ok(())
+            },
+            |t| {
+                destroyed.push(t);
+                Ok(())
+            },
+            || {
+                retained = true;
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("startup cancelled mid-upload"));
+        assert!(worker_synced, "queued worker green stream must drain on error");
+        assert!(compute_synced, "queued compute green stream must drain on error");
+        assert!(!context_synced, "un-queued primary context need not sync on error");
+        assert!(destroyed.is_empty(), "error path leaves template teardown to Drop");
+        assert_eq!(templates, vec![10, 20, 30]);
+        assert!(!retained);
+    }
+
+    #[test]
+    fn pipelined_graph_uploads_retain_resources_when_error_path_drain_fails() {
+        let mut templates = vec![10usize, 20];
+        let mut worker_synced = false;
+        let mut compute_synced = false;
+        let mut retained = false;
+
+        let err = finalize_pipelined_graph_uploads(
+            Err(invalid("graph instantiate failed")),
+            QueuedGraphUploads {
+                worker_stream: true,
+                compute_stream: true,
+                primary_context: false,
+            },
+            &mut templates,
+            || {
+                worker_synced = true;
+                Err(invalid("worker stream sync failed"))
+            },
+            || {
+                compute_synced = true;
+                Ok(())
+            },
+            || Ok(()),
+            |_| Ok(()),
+            || {
+                retained = true;
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("graph instantiate failed"));
+        assert!(worker_synced);
+        assert!(
+            compute_synced,
+            "compute stream must still attempt drain even if worker stream sync failed"
+        );
+        assert!(
+            retained,
+            "unconfirmed green-stream drain must retain driver/GPU resources"
+        );
+        assert_eq!(templates, vec![10, 20]);
+    }
+
+    #[test]
+    fn pipelined_graph_uploads_retain_remaining_templates_when_destroy_fails() {
+        let mut templates = vec![1usize, 2, 3];
+        let mut destroyed = Vec::new();
+        let mut retained = false;
+
+        let err = finalize_pipelined_graph_uploads(
+            Ok(()),
+            QueuedGraphUploads {
+                worker_stream: false,
+                compute_stream: true,
+                primary_context: false,
+            },
+            &mut templates,
+            || Ok(()),
+            || Ok(()),
+            || Ok(()),
+            |t| {
+                if t == 2 {
+                    return Err(invalid("cuGraphDestroy failed on template 2"));
+                }
+                destroyed.push(t);
+                Ok(())
+            },
+            || {
+                retained = true;
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("cuGraphDestroy failed on template 2"));
+        assert_eq!(destroyed, vec![3]);
+        assert_eq!(
+            templates,
+            vec![1, 2],
+            "failed template and earlier undestroyed templates must remain owned in self.templates"
+        );
+        assert!(!retained);
+    }
+
+    #[test]
+    fn pipelined_graph_uploads_retain_resources_and_templates_when_success_sync_fails() {
+        let mut templates = vec![1usize, 2];
+        let mut compute_synced = false;
+        let mut context_synced = false;
+        let mut destroyed = Vec::new();
+        let mut retained = false;
+
+        let err = finalize_pipelined_graph_uploads(
+            Ok(()),
+            QueuedGraphUploads {
+                worker_stream: true,
+                compute_stream: true,
+                primary_context: false,
+            },
+            &mut templates,
+            || Err(invalid("worker sync failed")),
+            || {
+                compute_synced = true;
+                Ok(())
+            },
+            || {
+                context_synced = true;
+                Ok(())
+            },
+            |t| {
+                destroyed.push(t);
+                Ok(())
+            },
+            || {
+                retained = true;
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("worker sync failed"));
+        assert!(compute_synced);
+        assert!(context_synced);
+        assert!(retained);
+        assert!(destroyed.is_empty());
+        assert_eq!(templates, vec![1, 2]);
+    }
+
+    #[test]
+    fn pipelined_graph_uploads_failed_drain_remains_visible_through_model_teardown() {
+        struct MockRank {
+            id: usize,
+            context: Handle,
+            undrained_graph_uploads: bool,
+            retained: bool,
+            retained_workers: bool,
+            synced_during_teardown: bool,
+        }
+        for upload_result in [
+            Err(invalid("cuGraphUpload cancelled")),
+            Ok(()),
+        ] {
+            let mut ranks = vec![
+                MockRank {
+                    id: 0,
+                    context: 0x1000usize as Handle,
+                    undrained_graph_uploads: false,
+                    retained: false,
+                    retained_workers: false,
+                    synced_during_teardown: false,
+                },
+                MockRank {
+                    id: 1,
+                    context: 0x2000usize as Handle,
+                    undrained_graph_uploads: false,
+                    retained: false,
+                    retained_workers: false,
+                    synced_during_teardown: false,
+                },
+            ];
+
+            let mut templates = vec![1usize, 2];
+            let mut upload_undrained = false;
+            let err = finalize_pipelined_graph_uploads(
+                upload_result,
+                QueuedGraphUploads {
+                    worker_stream: true,
+                    compute_stream: false,
+                    primary_context: false,
+                },
+                &mut templates,
+                || Err(invalid("worker stream sync failed")),
+                || Ok(()),
+                || Ok(()),
+                |_| Ok(()),
+                || {
+                    upload_undrained = true;
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("cuGraphUpload cancelled")
+                    || err.to_string().contains("worker stream sync failed")
+            );
+            assert!(upload_undrained);
+            record_undrained_graph_uploads(&mut ranks[1].undrained_graph_uploads);
+            assert!(
+                !ranks[1].context.is_null(),
+                "recording failed upload drain must not clear context before teardown"
+            );
+
+            let events = std::cell::RefCell::new(Vec::new());
+            let completed = super::model::teardown_model_ranks(
+                &mut ranks,
+                |rank| {
+                    events.borrow_mut().push(format!("drain-{}", rank.id));
+                    drain_rank_context(
+                        &mut rank.context,
+                        rank.undrained_graph_uploads,
+                        false,
+                        || {},
+                        || Ok(()),
+                        || Ok(()),
+                        || {
+                            rank.synced_during_teardown = true;
+                            true
+                        },
+                        |retain_workers| {
+                            rank.retained = true;
+                            rank.retained_workers = retain_workers;
+                        },
+                    )
+                },
+                |_| events.borrow_mut().push("host-subsystems".into()),
+                |rank| {
+                    events.borrow_mut().push(format!("destroy-{}", rank.id));
+                    true
+                },
+                |rank| events.borrow_mut().push(format!("release-ctx-{}", rank.id)),
+            );
+
+            assert!(
+                !completed,
+                "failed upload drain on rank 1 must prevent model teardown from releasing peer rank 0"
+            );
+            assert_eq!(
+                events.into_inner(),
+                vec!["drain-1", "drain-0"],
+                "teardown must drain peers in Phase 1 and skip Phases 2 and 3"
+            );
+            assert!(ranks[1].retained && ranks[1].retained_workers);
+            assert!(!ranks[1].synced_during_teardown);
+            assert!(ranks[1].context.is_null());
+            assert!(ranks[0].synced_during_teardown);
+
+            // Even after teardown nulls rank 1's context, repeat drain checks stay false.
+            let undrained_after_teardown = ranks[1].undrained_graph_uploads;
+            let repeat_drained = drain_rank_context(
+                &mut ranks[1].context,
+                undrained_after_teardown,
+                false,
+                || unreachable!("repeat drain must not cancel grammar delivery"),
+                || unreachable!("repeat drain must not stop workers"),
+                || unreachable!("repeat drain must not stop transfers"),
+                || unreachable!("repeat drain must not sync null context"),
+                |_| unreachable!("repeat drain need not re-retain after context cleared"),
+            );
+            assert!(
+                !repeat_drained,
+                "undrained_graph_uploads must remain false across repeat teardown/drain calls"
+            );
+        }
     }
 }

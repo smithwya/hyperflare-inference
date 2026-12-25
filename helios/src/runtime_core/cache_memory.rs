@@ -763,6 +763,10 @@ impl Layout {
 // mappings. Its automatic handle range (RS_UNIQUE_HANDLE_RANGE) contains
 // 524,288 entries shared by VMM handles and other driver objects.
 pub(super) const RM_HANDLE_RANGE: u64 = 1 << 19;
+// Per-local-GPU handle target above which single-host cache layouts compact
+// physical VMM chunks while keeping snapshot conflict spans bounded; unlike
+// `RM_HANDLE_RANGE`, exceeding this target is not an error.
+pub(super) const GPU_HANDLE_TARGET: u64 = 5_000;
 
 pub(super) fn local_handle_limit(os: &str, clustered: bool) -> Option<u64> {
     (os == "linux" && !clustered).then_some(RM_HANDLE_RANGE)
@@ -883,12 +887,21 @@ fn compact_cache_layouts_with_readers(
             "two-tier KV split overhead ({split_reserve} handles) exceeds local handle limit ({limit})"
         ))
     })?;
-    let after = plan_mapping_handles(
+    let max_readers = counts
+        .iter()
+        .flat_map(|(row, planes, _)| std::iter::once(*row).chain(planes.iter().copied()))
+        .max()
+        .unwrap_or(1);
+    let target = GPU_HANDLE_TARGET
+        .saturating_mul(max_readers)
+        .min(effective_limit);
+    let after = plan_mapping_handles_with_target(
         geometry,
         layouts,
         execution,
         before,
         counts.clone(),
+        target,
         effective_limit,
     )?;
     if let Some(dp) = device_pages {
@@ -919,18 +932,32 @@ fn compact_cache_layouts_with_readers(
     Ok((before, after))
 }
 
+#[cfg(test)]
 pub(super) fn plan_mapping_handles(
+    geometry: &[CacheGeometry],
+    layouts: &mut [Layout],
+    execution: u64,
+    total: u64,
+    counts: Vec<(u64, Vec<u64>, u64)>,
+    limit: u64,
+) -> Result<u64> {
+    plan_mapping_handles_with_target(geometry, layouts, execution, total, counts, limit, limit)
+}
+
+fn plan_mapping_handles_with_target(
     geometry: &[CacheGeometry],
     layouts: &mut [Layout],
     execution: u64,
     mut total: u64,
     mut counts: Vec<(u64, Vec<u64>, u64)>,
+    target: u64,
     limit: u64,
 ) -> Result<u64> {
-    // Preserve individual alias ranges when the normal plan fits, then
+    let target = target.min(limit);
+    // Preserve individual alias ranges when the normal plan fits under `target`, then
     // preserve all occupied low-page prefixes where longer runs suffice.
-    // Only explore larger page groups if that plan still exhausts the range.
-    if total < limit {
+    // Only explore larger page groups if that plan still exceeds `target`.
+    if total < target {
         return Ok(total);
     }
     for ((layout, g), (row, planes, charge)) in
@@ -942,11 +969,66 @@ pub(super) fn plan_mapping_handles(
                 total -= *charge - cost;
                 *charge = cost;
                 *layout = candidate;
-                if total < limit {
+                if total < target {
                     return Ok(total);
                 }
             }
         }
+    }
+
+    // Soft compaction: already below the hard driver `limit`, so only compact down toward
+    // `target` while capping each rank's page-group growth at `page_capacity / 16`.
+    if total < limit {
+        let mut best_soft_total = total;
+        let mut best_soft_layouts: Option<Vec<Layout>> = None;
+        let mut granules = 1u64;
+        loop {
+            let mut soft_group_fits = false;
+            let mut whole_planes = true;
+            let mut trial_total = total;
+            let mut trial_layouts = layouts.to_vec();
+            let mut trial_counts = counts.clone();
+            for ((layout, g), (row, planes, charge)) in
+                trial_layouts.iter_mut().zip(geometry).zip(&mut trial_counts)
+            {
+                if trial_total < target {
+                    break;
+                }
+                let densest = g.planes.iter().map(|p| p.unit_bytes).max().unwrap();
+                let group = granules
+                    .saturating_mul(layout.alignment)
+                    .div_ceil(densest)
+                    .min(g.page_capacity);
+                if group > g.page_capacity / 16 {
+                    continue;
+                }
+                soft_group_fits = true;
+                whole_planes &= group == g.page_capacity;
+                let mut candidate = Layout::grouped(g, execution, layout.alignment, group)?;
+                candidate.pack_rows(g)?;
+                let cost = candidate.handle_charge(*row, planes)?;
+                if cost < *charge {
+                    trial_total -= *charge - cost;
+                    *charge = cost;
+                    *layout = candidate;
+                }
+            }
+            if trial_total < best_soft_total {
+                best_soft_total = trial_total;
+                best_soft_layouts = Some(trial_layouts);
+            }
+            if best_soft_total < target || whole_planes || !soft_group_fits {
+                break;
+            }
+            granules = match granules.checked_mul(2) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        if let Some(best) = best_soft_layouts {
+            layouts.clone_from_slice(&best);
+        }
+        return Ok(best_soft_total);
     }
 
     // Prefix packing alone still exceeds the local handle limit. Search uniformly across
@@ -1540,6 +1622,80 @@ mod tests {
                 (0, 0)
             );
             assert_eq!(layouts[0].aliases, canonical);
+        }
+    }
+
+    #[test]
+    fn high_page_single_gpu_cache_compacts_under_soft_handle_target() {
+        let alignment = 2 << 20;
+        let units = [65_536u64, 65_536, 4_096].repeat(13);
+        let pages = 31_250;
+        let execution = 9;
+        let snapshots = 217;
+        let g = geometry(122_014_720, &units, pages, execution + snapshots);
+        let mut layouts =
+            vec![Layout::new(&g, execution, &vec![alignment; units.len()], alignment).unwrap()];
+        let baseline_chunks = layouts[0].chunks.len();
+        let peers = HashMap::new();
+        let unpinned = vec![vec![false; units.len()]];
+        let (before, after) = compact_cache_layouts_with_readers(
+            &[(&peers, vec![(0x9000u64, 110u64)])],
+            std::slice::from_ref(&g),
+            &mut layouts,
+            execution,
+            local_handle_limit("linux", false),
+            None,
+            &unpinned,
+        )
+        .unwrap();
+        assert!(before > 17_000, "before={before}");
+        assert!(after < GPU_HANDLE_TARGET, "after={after}");
+        assert!(
+            layouts[0].chunks.len() * 3 < baseline_chunks,
+            "expected >66% chunk reduction: {} -> {}",
+            baseline_chunks,
+            layouts[0].chunks.len()
+        );
+        for (plane, &unit) in units.iter().enumerate() {
+            let mut pieces: Vec<_> = layouts[0]
+                .chunks
+                .iter()
+                .filter(|c| c.plane == plane)
+                .collect();
+            pieces.sort_by_key(|c| c.offset);
+            let mut end = 0;
+            for piece in pieces {
+                assert_eq!(piece.offset, end);
+                assert_eq!(piece.bytes % alignment, 0);
+                end += piece.bytes;
+            }
+            assert_eq!(end, (pages * unit).div_ceil(alignment) * alignment);
+        }
+        for (idx, range) in layouts[0].aliases.iter().enumerate() {
+            let touched = layouts[0].row_conflicts(&g, execution + idx as u64);
+            assert_eq!(touched.first().copied(), Some(range.start as u64));
+            assert_eq!(touched.last().copied(), Some((range.end - 1) as u64));
+            assert!((range.end - range.start) <= 1_024, "range={range:?}");
+        }
+
+        // Fixed handles exceeding GPU_HANDLE_TARGET on a small pool must still succeed
+        // without coarsening to whole planes while below RM_HANDLE_RANGE.
+        let small = geometry(122_014_720, &units, 2_048, execution + 12);
+        let mut small_layouts =
+            vec![Layout::new(&small, execution, &vec![alignment; units.len()], alignment).unwrap()];
+        let (_, small_after) = compact_cache_layouts_with_readers(
+            &[(&peers, vec![(0x9000u64, 3_000u64)])],
+            std::slice::from_ref(&small),
+            &mut small_layouts,
+            execution,
+            local_handle_limit("linux", false),
+            None,
+            &unpinned,
+        )
+        .unwrap();
+        assert!(small_after < RM_HANDLE_RANGE);
+        for range in &small_layouts[0].aliases {
+            assert!((range.end - range.start) < 512, "small range={range:?}");
         }
     }
 
