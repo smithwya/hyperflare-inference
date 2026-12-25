@@ -3025,17 +3025,27 @@ impl NativeResources {
                     "cuGraphUpload",
                     (driver.graph_upload)(executable, upload_stream),
                 )?;
-                if upload_stream.is_null() {
-                    driver.check("cuCtxSynchronize", (driver.context_sync)())?;
-                } else {
-                    driver.check("cuStreamSynchronize", (driver.stream_sync)(upload_stream))?;
-                }
-                driver.check("cuGraphDestroy", (driver.graph_destroy)(handle))?;
-                self.templates.pop();
                 phase.advance(1);
+            }
+            if let Some(partition) = self.green_partition.as_ref() {
+                if !partition.worker_stream.is_null() {
+                    driver.check(
+                        "cuStreamSynchronize",
+                        (driver.stream_sync)(partition.worker_stream),
+                    )?;
+                }
+                if !partition.compute_stream.is_null() {
+                    driver.check(
+                        "cuStreamSynchronize",
+                        (driver.stream_sync)(partition.compute_stream),
+                    )?;
+                }
             }
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
             driver.check("cuCtxSynchronize", (driver.context_sync)())?;
+            for template in self.templates.drain(..).rev() {
+                driver.check("cuGraphDestroy", (driver.graph_destroy)(template))?;
+            }
             if let Some(worker) = core
                 .execution
                 .as_ref()
