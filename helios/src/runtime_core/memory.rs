@@ -626,7 +626,8 @@ impl NativeResources {
             {
                 let meminfo =
                     std::fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
-                shared_available(&meminfo, total)
+                let available = shared_available(&meminfo, total)?;
+                Ok(flare_eos::clamp_cgroup_memory(available as u64, total as u64).0 as usize)
             }
         }
     }
