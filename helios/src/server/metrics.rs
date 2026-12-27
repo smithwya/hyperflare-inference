@@ -195,6 +195,12 @@ pub struct Snapshot {
     /// when it declares none. Times verification steps per second, the weight bandwidth consumed.
     #[serde(default)]
     pub decode_weight_bytes: u64,
+    /// Cumulative maximum rank-local CUDA duration of completed pure decode and speculative steps.
+    #[serde(default)]
+    pub decode_step_nanoseconds_total: u64,
+    /// Committed generated tokens produced by completed pure decode and speculative steps.
+    #[serde(default)]
+    pub decode_tokens_total: u64,
 }
 
 impl Snapshot {
@@ -492,6 +498,12 @@ impl AdmissionLimit {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct DecodeStepTotals {
+    nanoseconds: u64,
+    tokens: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Metrics {
     pub scheduler_trace: scheduler::SchedulerMetrics,
@@ -539,6 +551,9 @@ pub(super) struct Metrics {
     pub cancelled: AtomicU64,
     pub failed: AtomicU64,
     replay_gpu_ns: AtomicU64,
+    /// Cumulative decode-step nanoseconds and committed tokens guarded under
+    /// one lock so Prometheus and JSON scrapes never observe split pairs.
+    decode_step: std::sync::Mutex<DecodeStepTotals>,
     replay_readiness_wait_ns: AtomicU64,
     grammar_readiness_wait_ns: AtomicU64,
     replay_readiness_samples: AtomicU64,
@@ -835,9 +850,14 @@ impl Metrics {
         (packed >> 32, packed & 0xffff_ffff)
     }
 
+    fn decode_step_totals(&self) -> DecodeStepTotals {
+        *self.decode_step.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn snapshot(&self, learned_drafter: bool) -> Snapshot {
         let (cached_pages, cached_pages_pinned, cached_pages_idle) = self.load_cached_pages();
         let (request_kv_pages, reserved_kv_pages) = self.load_request_and_reserved_pages();
+        let decode_step = self.decode_step_totals();
         let mut snapshot = Snapshot {
             draft_steps: if learned_drafter { self.learned_draft_steps.load(Ordering::Relaxed) } else { 0 },
             prefill_tokens: self.prefill_tokens.load(Ordering::Relaxed),
@@ -871,6 +891,8 @@ impl Metrics {
             host_bytes_out: self.host_bytes_out.load(Ordering::Relaxed),
             host_bytes_in: self.host_bytes_in.load(Ordering::Relaxed),
             decode_weight_bytes: self.decode_weight_bytes,
+            decode_step_nanoseconds_total: decode_step.nanoseconds,
+            decode_tokens_total: decode_step.tokens,
             ..Snapshot::default()
         };
         for widths in &self.speculative {
@@ -946,6 +968,15 @@ impl Metrics {
             _ => return,
         };
         self.sampling_launches[sampling_index].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn decode_step_completed(&self, elapsed_ns: u64, committed_tokens: usize) {
+        if elapsed_ns == 0 && committed_tokens == 0 {
+            return;
+        }
+        let mut totals = self.decode_step.lock().unwrap_or_else(|e| e.into_inner());
+        totals.nanoseconds = totals.nanoseconds.saturating_add(elapsed_ns);
+        totals.tokens = totals.tokens.saturating_add(committed_tokens as u64);
     }
 
     pub fn speculative_completed(
@@ -1648,6 +1679,21 @@ impl Metrics {
                 "flare_requests_finished_total{{finish_reason=\"{label}\"}} {value}"
             );
         }
+        let decode_step = self.decode_step_totals();
+        for (name, help, value) in [
+            (
+                "decode_step_nanoseconds_total",
+                "Cumulative maximum rank-local CUDA duration of completed pure decode and speculative verification steps.",
+                decode_step.nanoseconds,
+            ),
+            (
+                "decode_tokens_total",
+                "Committed generated tokens produced by completed pure decode and speculative verification steps.",
+                decode_step.tokens,
+            ),
+        ] {
+            metric(&mut text, name, "counter", help, value);
+        }
         for (name, help, value) in [
             (
                 "prefill_tokens_total",
@@ -2284,7 +2330,7 @@ pub(super) fn metric(
     );
 }
 
-fn escape_prometheus_label(value: &str) -> String {
+pub(super) fn escape_prometheus_label(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -3668,4 +3714,75 @@ fn grammar_readiness_wait_renders_separately_from_embedding_readiness_wait() {
     let rendered = metrics.render();
     assert!(rendered.contains("flare_replay_readiness_wait_nanoseconds_total 15\n"));
     assert!(rendered.contains("flare_grammar_readiness_wait_nanoseconds_total 42\n"));
+}
+
+#[cfg(test)]
+#[test]
+fn decode_step_counters_accumulate_and_round_trip_through_snapshot() {
+    let metrics = Metrics::new(0, 0, 0, 16);
+    metrics.decode_step_completed(2_500, 3);
+    metrics.decode_step_completed(0, 0);
+    metrics.decode_step_completed(1_700, 2);
+    let snap = metrics.snapshot(false);
+    assert_eq!(snap.decode_step_nanoseconds_total, 4_200);
+    assert_eq!(snap.decode_tokens_total, 5);
+    let roundtrip: Snapshot = serde_json::from_value(snap.json(false)).unwrap();
+    assert_eq!(roundtrip.decode_step_nanoseconds_total, 4_200);
+    assert_eq!(roundtrip.decode_tokens_total, 5);
+    let text = metrics.render();
+    assert!(text.lines().any(|line| line == "flare_decode_step_nanoseconds_total 4200"));
+    assert!(text.lines().any(|line| line == "flare_decode_tokens_total 5"));
+}
+
+#[cfg(test)]
+#[test]
+fn decode_step_snapshot_and_render_never_split_tokens_and_nanoseconds() {
+    let metrics = std::sync::Arc::new(Metrics::new(0, 0, 0, 16));
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+
+    let writer_metrics = metrics.clone();
+    let writer_done = done.clone();
+    let writer = std::thread::spawn(move || {
+        for _ in 0..500_000 {
+            writer_metrics.decode_step_completed(2_000_000, 1);
+        }
+        writer_done.store(true, Ordering::Release);
+    });
+
+    let mut reads = 0usize;
+    while !done.load(Ordering::Acquire) {
+        let snap = metrics.snapshot(false);
+        assert_eq!(
+            snap.decode_step_nanoseconds_total,
+            snap.decode_tokens_total * 2_000_000,
+            "split decode_step snapshot: ns={} tokens={}",
+            snap.decode_step_nanoseconds_total,
+            snap.decode_tokens_total,
+        );
+        if reads % 64 == 0 {
+            let text = metrics.render();
+            let ns = text
+                .lines()
+                .find_map(|l| l.strip_prefix("flare_decode_step_nanoseconds_total "))
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            let toks = text
+                .lines()
+                .find_map(|l| l.strip_prefix("flare_decode_tokens_total "))
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            assert_eq!(
+                ns,
+                toks * 2_000_000,
+                "split decode_step Prometheus render: ns={ns} tokens={toks}",
+            );
+        }
+        reads += 1;
+    }
+    writer.join().unwrap();
+    let final_snap = metrics.snapshot(false);
+    assert_eq!(final_snap.decode_tokens_total, 500_000);
+    assert_eq!(final_snap.decode_step_nanoseconds_total, 500_000 * 2_000_000);
 }
