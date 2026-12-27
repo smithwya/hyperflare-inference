@@ -431,9 +431,12 @@ pub(super) fn decode_with_locations(
                 {
                     return Err(invalid("invalid Engram buffer layout"));
                 }
-                Ok(())
+                Ok(buf_rows)
             };
-            validate_buffer(hash_buffer, "int64", tokens, core_heads as u64)?;
+            let hash_tokens = validate_buffer(hash_buffer, "int64", tokens, core_heads as u64)?;
+            let mut workspace_rows = hash_tokens
+                .checked_mul(core_heads as u64)
+                .ok_or_else(|| invalid("Engram staging row count overflow"))?;
             let mut required_buffers = vec![(&table.weight_buffer, "uint8", row_bytes as u64)];
             if let Some(bytes) = scale_bytes {
                 required_buffers.push((&table.scale_buffer, "uint8", bytes as u64));
@@ -444,7 +447,8 @@ pub(super) fn decode_with_locations(
                     .iter()
                     .find(|b| &b.name == name)
                     .ok_or_else(|| invalid("rank lacks Engram input buffer"))?;
-                validate_buffer(buffer, dtype, max_staged_rows, columns)?;
+                let buf_rows = validate_buffer(buffer, dtype, max_staged_rows, columns)?;
+                workspace_rows = workspace_rows.min(buf_rows);
             }
             let validate_mailbox = |name: &str, min_len: u64, max_len: Option<u64>, label: &str| {
                 let mailbox = execution
@@ -488,7 +492,10 @@ pub(super) fn decode_with_locations(
                 )?;
             }
             if has_prefetch {
-                let max_prefetch_len = max_staged_rows
+                // Bound the exported prefetch mailbox against the core's prepared staging
+                // workspace rather than post-selection `max_staged_rows` so pruning graphs for a
+                // lower `--max-concurrency` accepts valid cores while rejecting over-wide mailboxes.
+                let max_prefetch_len = workspace_rows
                     .checked_add(2)
                     .ok_or_else(|| invalid("Engram prefetch mailbox length overflow"))?;
                 let len = validate_mailbox(
@@ -909,6 +916,25 @@ mod tests {
         let (cat_a, core_a) = make(100);
         let (_, core_b) = make(200);
         assert!(decode(cat_a, &archive, &[core_a, core_b], 0, 4).is_err());
+
+        // Pruning graphs for a smaller concurrency lowers `max_staged_rows` below the exported
+        // staging workspace (768 rows); a mailbox sized to the prepared workspace (770) must pass,
+        // while exceeding the prepared workspace (771) must still reject.
+        let (pruned_ok_cat, mut pruned_ok_core) = make(770);
+        let pruned_graph = &mut pruned_ok_core.execution.as_mut().unwrap().graphs[0];
+        pruned_graph.batch_capacity = 64;
+        pruned_graph.packed_token_capacity = 64;
+        let pruned_decoded = decode(pruned_ok_cat, &archive, &[pruned_ok_core], 0, 4).unwrap();
+        assert_eq!(
+            pruned_decoded.tables[0].prefetch,
+            Some(("engram_1_prefetch".into(), 768))
+        );
+
+        let (pruned_bad_cat, mut pruned_bad_core) = make(771);
+        let bad_graph = &mut pruned_bad_core.execution.as_mut().unwrap().graphs[0];
+        bad_graph.batch_capacity = 64;
+        bad_graph.packed_token_capacity = 64;
+        assert!(decode(pruned_bad_cat, &archive, &[pruned_bad_core], 0, 4).is_err());
     }
 
     #[test]
