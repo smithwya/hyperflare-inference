@@ -945,6 +945,7 @@ impl RankVmmState {
                 self.driver
                     .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
                 let fixed = self.fixed_allocations.clone();
+                let mut zeroed_fixed = false;
                 for alloc in &fixed {
                     if alloc.pinned || alloc.nbytes == 0 {
                         continue;
@@ -972,6 +973,7 @@ impl RankVmmState {
                             "cuMemsetD8_v2(wake)",
                             (self.driver.zero)(alloc.address, 0, alloc.nbytes),
                         )?;
+                        zeroed_fixed = true;
                     }
                     restored_bytes = restored_bytes.saturating_add(alloc.nbytes as u64);
                 }
@@ -1074,14 +1076,28 @@ impl RankVmmState {
                             let reload = self.reload_plan.as_ref().ok_or_else(|| {
                                 invalid("level-2 wake requires retained core reload metadata")
                             })?;
-                            payload::load_device_plan_direct(
-                                &self.driver,
-                                &reload.source_path,
-                                &reload.device_plan,
+                            reload_level2_device_payload(
+                                zeroed_fixed,
+                                || {
+                                    self.driver.check(
+                                        "cuCtxSynchronize(pre_level2_reload)",
+                                        (self.driver.context_sync)(),
+                                    )
+                                },
+                                || {
+                                    payload::load_device_plan_direct(
+                                        &self.driver,
+                                        &reload.source_path,
+                                        &reload.device_plan,
+                                    )
+                                },
+                                || {
+                                    for reloc in &reload.relocations {
+                                        apply_resolved_relocation(&self.driver, *reloc)?;
+                                    }
+                                    Ok(())
+                                },
                             )?;
-                            for reloc in &reload.relocations {
-                                apply_resolved_relocation(&self.driver, *reloc)?;
-                            }
                             (
                                 reload.cold_wake.as_ref().is_some_and(|p| !p.graphs.is_empty()),
                                 reload.capacity_target,
@@ -1191,6 +1207,25 @@ fn shared_cache_chunk_properties(
         windows: null_mut(),
         flags: device_properties.flags,
     })
+}
+
+/// Drain legacy default-stream zeroing before level-2 direct payload reload.
+///
+/// `cuMemsetD8_v2` executes asynchronously on legacy stream 0 while
+/// `payload::load_device_plan_direct` uploads on a `CU_STREAM_NON_BLOCKING` stream that does not
+/// serialize against stream 0. Synchronizing before the reload prevents in-flight zeroing of
+/// partially stored VMM slabs from overwriting freshly uploaded weights or initial state.
+fn reload_level2_device_payload(
+    zeroed_fixed: bool,
+    sync_zeroing: impl FnOnce() -> Result<()>,
+    load_payload: impl FnOnce() -> Result<()>,
+    apply_relocations: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if zeroed_fixed {
+        sync_zeroing()?;
+    }
+    load_payload()?;
+    apply_relocations()
 }
 
 fn remaining_wake_tuning_budget(deadline: Instant, now: Instant) -> Option<Duration> {
@@ -2743,6 +2778,70 @@ mod tests {
             .err()
             .expect("host chunk without host_location must fail");
         assert!(matches!(missing, Error::Execution(_)));
+    }
+
+    #[test]
+    fn level2_reload_synchronizes_default_stream_zeroing_before_nonblocking_payload_upload() {
+        let events = std::cell::RefCell::new(Vec::new());
+        reload_level2_device_payload(
+            true,
+            || {
+                events.borrow_mut().push("sync_zeroing");
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push("load_payload");
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push("apply_relocations");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *events.borrow(),
+            ["sync_zeroing", "load_payload", "apply_relocations"]
+        );
+
+        let aborted = std::cell::RefCell::new(Vec::new());
+        let err = reload_level2_device_payload(
+            true,
+            || {
+                aborted.borrow_mut().push("sync_zeroing");
+                Err(invalid("cuCtxSynchronize(pre_level2_reload) failed"))
+            },
+            || {
+                aborted.borrow_mut().push("load_payload");
+                Ok(())
+            },
+            || {
+                aborted.borrow_mut().push("apply_relocations");
+                Ok(())
+            },
+        )
+        .expect_err("sync failure must abort level-2 reload before non-blocking upload");
+        assert!(err.to_string().contains("pre_level2_reload"));
+        assert_eq!(*aborted.borrow(), ["sync_zeroing"]);
+
+        let skipped = std::cell::RefCell::new(Vec::new());
+        reload_level2_device_payload(
+            false,
+            || {
+                skipped.borrow_mut().push("sync_zeroing");
+                Ok(())
+            },
+            || {
+                skipped.borrow_mut().push("load_payload");
+                Ok(())
+            },
+            || {
+                skipped.borrow_mut().push("apply_relocations");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*skipped.borrow(), ["load_payload", "apply_relocations"]);
     }
 
     #[test]
