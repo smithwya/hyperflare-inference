@@ -3967,6 +3967,9 @@ impl<'a> Worker<'a> {
         // budget before marking the server awake.
         let remaining_wake = wake_timeout.saturating_sub(wake_started.elapsed());
         executor.replay_wake_tuning(remaining_wake)?;
+        if let Some(gd) = &executor.manifest().grammar_delivery {
+            gd.controller.invalidate_device_indices();
+        }
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));

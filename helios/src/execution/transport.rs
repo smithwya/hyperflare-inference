@@ -3039,6 +3039,10 @@ impl GraphExecutor {
         }
         if let Some(gd) = &resources.grammar_delivery {
             gd.drain().map_err(Error::drain)?;
+            // `synchronize_idle` precedes VMM sleep, which unmaps and zeroes
+            // `grammar_row_mask_index`. Invalidating the shared controller epoch ensures every
+            // local rank re-uploads `-1` unconstrained indices on the first post-wake frame.
+            gd.invalidate_device_indices();
         }
         Ok(())
     }

@@ -1222,6 +1222,10 @@ pub struct Controller {
     step_hints: Mutex<HashMap<u64, usize>>,
     slot_generations: Mutex<[u64; REQUEST_LANES]>,
     active_slots: AtomicU64,
+    /// Monotonic invalidation epoch bumped whenever device VMM backing may have been zeroed
+    /// (such as VMM sleep/wake), forcing every rank's `Transfers` to re-upload the `-1`
+    /// unconstrained `grammar_row_mask_index` vector before skipping per-step uploads again.
+    device_index_epoch: AtomicU64,
     cancelled: Arc<AtomicBool>,
     has_replication: Arc<AtomicBool>,
     replication: Arc<Mutex<Option<ReplicationSink>>>,
@@ -1367,6 +1371,7 @@ impl Controller {
             step_hints: Mutex::new(HashMap::new()),
             slot_generations: Mutex::new([0; REQUEST_LANES]),
             active_slots: AtomicU64::new(0),
+            device_index_epoch: AtomicU64::new(0),
             cancelled,
             has_replication,
             replication,
@@ -1462,6 +1467,17 @@ impl Controller {
 
     pub fn descriptor(&self) -> &Descriptor {
         &self.descriptor
+    }
+
+    /// Return the current device-index validity epoch shared across all local ranks.
+    pub fn device_index_epoch(&self) -> u64 {
+        self.device_index_epoch.load(Ordering::Acquire)
+    }
+
+    /// Invalidate cached unconstrained `grammar_row_mask_index` state across every rank sharing
+    /// this controller so the next unconstrained frame re-uploads `-1` entries after VMM sleep.
+    pub fn invalidate_device_indices(&self) {
+        self.device_index_epoch.fetch_add(1, Ordering::Release);
     }
 
     pub fn request_capacity(&self) -> usize {
@@ -2290,6 +2306,27 @@ impl std::fmt::Debug for Binding {
     }
 }
 
+/// Tracks whether this rank's device `grammar_row_mask_index` buffer already holds all `-1`
+/// entries for the controller's current device-index epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UnconstrainedDeviceIndexCache {
+    synced_epoch: Option<u64>,
+}
+
+impl UnconstrainedDeviceIndexCache {
+    fn needs_upload(self, epoch: u64) -> bool {
+        self.synced_epoch != Some(epoch)
+    }
+
+    fn mark_synced(&mut self, epoch: u64) {
+        self.synced_epoch = Some(epoch);
+    }
+
+    fn invalidate(&mut self) {
+        self.synced_epoch = None;
+    }
+}
+
 /// Per-rank CUDA transfer engine owned by `GraphExecutor`.
 pub(crate) struct Transfers {
     binding: Binding,
@@ -2302,7 +2339,7 @@ pub(crate) struct Transfers {
     mailbox_words: usize,
     device_row_mask_index: usize,
     device_masks: usize,
-    device_index_unconstrained: bool,
+    unconstrained_device_index: UnconstrainedDeviceIndexCache,
 }
 
 impl Transfers {
@@ -2380,7 +2417,7 @@ impl Transfers {
             mailbox_words: required_words,
             device_row_mask_index: rmi_buf.address,
             device_masks: masks_buf.address,
-            device_index_unconstrained: false,
+            unconstrained_device_index: UnconstrainedDeviceIndexCache::default(),
         })
     }
 
@@ -2406,9 +2443,10 @@ impl Transfers {
         let index_bytes = desc.row_mask_index_bytes().unwrap();
 
         if dma_rows == 0 {
+            let epoch = self.binding.controller.device_index_epoch();
             let result = (|| -> Result<()> {
                 self.stream.wait(inputs_ready)?;
-                if !self.device_index_unconstrained {
+                if self.unconstrained_device_index.needs_upload(epoch) {
                     unsafe {
                         match compute {
                             Some(kernel) => kernel.copy(
@@ -2429,7 +2467,7 @@ impl Transfers {
                             )?,
                         }
                     }
-                    self.device_index_unconstrained = true;
+                    self.unconstrained_device_index.mark_synced(epoch);
                 }
                 unsafe {
                     self.stream.record_borrowed(self.binding.event)?;
@@ -2445,7 +2483,7 @@ impl Transfers {
             return Ok(());
         }
 
-        self.device_index_unconstrained = false;
+        self.unconstrained_device_index.invalidate();
         let mask_bytes = dma_rows * desc.mask_row_bytes().unwrap();
         let staging = &self
             .binding
@@ -2579,6 +2617,10 @@ impl Transfers {
 
     pub fn drain(&self) -> Result<()> {
         self.stream.synchronize()
+    }
+
+    pub fn invalidate_device_indices(&self) {
+        self.binding.controller.invalidate_device_indices();
     }
 }
 
@@ -5321,5 +5363,50 @@ mod cuda_tests {
         assert!(table_c.validate_start_for_rank(5, 1).is_err());
         assert!(table_c.begin_frame_for_rank(5, 1, || 2).is_err());
         assert!(table_c.validate_start_for_rank(5, 0).is_err());
+    }
+
+    #[test]
+    fn device_index_invalidation_forces_unconstrained_reupload_across_all_ranks() {
+        let desc = Descriptor {
+            mailbox_buffer: "gd_mailbox".into(),
+            row_mask_index_buffer: "gd_row_mask_index".into(),
+            masks_buffer: "gd_masks".into(),
+            ready_event: "gd_ready".into(),
+            max_packed_rows: 4,
+            mask_words: 2,
+            commit_token_capacity: 4,
+            readiness_interval: None,
+        };
+        let controller = Controller::new_for_test_with_world(desc, 4, 4, 2).unwrap();
+        let mut rank0 = UnconstrainedDeviceIndexCache::default();
+        let mut rank1 = UnconstrainedDeviceIndexCache::default();
+
+        // Initial unconstrained frame uploads on both ranks, then skips on subsequent frames.
+        let epoch0 = controller.device_index_epoch();
+        assert!(rank0.needs_upload(epoch0));
+        assert!(rank1.needs_upload(epoch0));
+        rank0.mark_synced(epoch0);
+        rank1.mark_synced(epoch0);
+        assert!(!rank0.needs_upload(controller.device_index_epoch()));
+        assert!(!rank1.needs_upload(controller.device_index_epoch()));
+
+        // VMM sleep/wake invalidates the shared controller epoch, forcing every rank to re-upload
+        // `-1` unconstrained indices over freshly zeroed device memory.
+        controller.invalidate_device_indices();
+        let epoch1 = controller.device_index_epoch();
+        assert_ne!(epoch1, epoch0);
+        assert!(rank0.needs_upload(epoch1));
+        assert!(rank1.needs_upload(epoch1));
+        rank0.mark_synced(epoch1);
+        assert!(!rank0.needs_upload(epoch1));
+        assert!(rank1.needs_upload(epoch1));
+        rank1.mark_synced(epoch1);
+        assert!(!rank1.needs_upload(epoch1));
+
+        // Constrained frame (`dma_rows > 0`) invalidates only the local rank cache until the next
+        // unconstrained frame restores `-1` indices.
+        rank0.invalidate();
+        assert!(rank0.needs_upload(epoch1));
+        assert!(!rank1.needs_upload(epoch1));
     }
 }
