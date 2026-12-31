@@ -678,6 +678,8 @@ struct Incoming {
     prompt_scored: usize,
     /// Retry admission only after the relevant progress event occurs.
     blocked: Option<AdmissionBlock>,
+    /// Count of younger admissions allowed past this request while waiting on capacity.
+    capacity_bypasses: u32,
     /// Pool lookup started on arrival. A ticket that will never be answered is
     /// replaced when next selected for admission; pending tickets survive until
     /// prefill submission.
@@ -699,6 +701,10 @@ struct Incoming {
     /// shared-prompt fan-out group. Cleared once its prompt-end state is ready.
     fanout_leader: Option<u64>,
 }
+
+/// Maximum younger admissions allowed past a capacity-blocked waiter before
+/// admission stops backfilling and drains running work for the waiter.
+const MAX_CAPACITY_BYPASSES: u32 = 1;
 
 /// Reason an [`Incoming`] request is parked until admission can make progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -932,6 +938,20 @@ impl Incoming {
 
     fn allows_host_lookup(&self) -> bool {
         self.host_lookup && self.prompt.cache_write_policy.allows_gpu_checkpoints()
+    }
+
+    fn holds_capacity_barrier(
+        &self,
+        resources: (crate::cache::Fence, usize, usize, usize, usize, usize),
+    ) -> bool {
+        if self.cancelled.load(Ordering::Acquire) || self.capacity_bypasses < MAX_CAPACITY_BYPASSES
+        {
+            return false;
+        }
+        if self.prompt.data.audio_reference.is_some() && resources.5 == 0 {
+            return false;
+        }
+        matches!(self.blocked, Some(AdmissionBlock::Capacity(saved)) if saved == resources)
     }
 
     fn clear_pool_lookup(&mut self) {
@@ -2725,6 +2745,7 @@ impl ModelRuntime {
                 host_lookup,
                 readmitted: false,
                 blocked: None,
+                capacity_bypasses: 0,
                 pool_lookup: None,
                 pool_lookup_started: None,
                 pool_lookup_reissued: false,
@@ -4837,21 +4858,40 @@ impl<'a> Worker<'a> {
                     .is_some_and(|block| block.is_blocked(resources))
                     && !incoming.awaits_pool(now)
             };
-            let parked = self
-                .parked
-                .iter()
-                .position(|(incoming, _)| eligible(incoming));
-            let (mut incoming, parked, position) = match parked {
-                Some(index) => {
-                    let (incoming, parked) = self.parked.remove(index).unwrap();
-                    (incoming, Some(parked), index)
+            let drain_can_free_capacity = self.active.iter().any(Option::is_some)
+                || !self.exports.is_empty()
+                || self.store_in_flight;
+            let mut selected: Option<(bool, usize)> = None;
+            let mut barrier_hit = false;
+            for (index, (candidate, _)) in self.parked.iter().enumerate() {
+                if candidate.cancelled.load(Ordering::Acquire) || eligible(candidate) {
+                    selected = Some((true, index));
+                    break;
                 }
-                None => {
-                    let Some(index) = self.pending.iter().position(eligible) else {
+                if drain_can_free_capacity && candidate.holds_capacity_barrier(resources) {
+                    barrier_hit = true;
+                    break;
+                }
+            }
+            if selected.is_none() && !barrier_hit {
+                for (index, candidate) in self.pending.iter().enumerate() {
+                    if candidate.cancelled.load(Ordering::Acquire) || eligible(candidate) {
+                        selected = Some((false, index));
                         break;
-                    };
-                    (self.pending.remove(index).unwrap(), None, index)
+                    }
+                    if drain_can_free_capacity && candidate.holds_capacity_barrier(resources) {
+                        break;
+                    }
                 }
+            }
+            let Some((from_parked, position)) = selected else {
+                break;
+            };
+            let (mut incoming, parked) = if from_parked {
+                let (incoming, parked) = self.parked.remove(position).unwrap();
+                (incoming, Some(parked))
+            } else {
+                (self.pending.remove(position).unwrap(), None)
             };
             if incoming.cancelled.load(Ordering::Acquire) {
                 if let Some(parked) = &parked {
@@ -5177,6 +5217,25 @@ impl<'a> Worker<'a> {
                 incoming.clear_pool_lookup();
             }
             incoming.restore_wait = RestoreWait::default();
+            incoming.capacity_bypasses = 0;
+            if from_parked {
+                for (waiter, _) in self.parked.iter_mut().take(position) {
+                    if matches!(waiter.blocked, Some(AdmissionBlock::Capacity(_))) {
+                        waiter.capacity_bypasses = waiter.capacity_bypasses.saturating_add(1);
+                    }
+                }
+            } else {
+                for waiter in self
+                    .parked
+                    .iter_mut()
+                    .map(|(waiter, _)| waiter)
+                    .chain(self.pending.iter_mut().take(position))
+                {
+                    if matches!(waiter.blocked, Some(AdmissionBlock::Capacity(_))) {
+                        waiter.capacity_bypasses = waiter.capacity_bypasses.saturating_add(1);
+                    }
+                }
+            }
             incoming.notify_admission(Ok(()));
             self.active[slot] = Some(Active {
                 request: handle,
@@ -7561,9 +7620,11 @@ fn next_admission(
         .map(|(incoming, _)| incoming)
         .chain(pending)
         .find(|incoming| {
-            !incoming
-                .blocked
-                .is_some_and(|block| block.is_blocked(resources))
+            !incoming.cancelled.load(Ordering::Acquire)
+                && (!incoming
+                    .blocked
+                    .is_some_and(|block| block.is_blocked(resources))
+                    || incoming.holds_capacity_barrier(resources))
         })
         .map(|incoming| crate::scheduler::NextAdmission {
             prompt_tokens: incoming.prompt.tokens.len(),
@@ -8522,6 +8583,7 @@ mod tests {
             prompt_score_end: 0,
             prompt_scored: 0,
             blocked: None,
+            capacity_bypasses: 0,
             pool_lookup: None,
             pool_lookup_started: None,
             pool_lookup_reissued: false,

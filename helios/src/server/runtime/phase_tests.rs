@@ -286,6 +286,7 @@ impl Fixture {
                 prompt_score_end: 0,
                 prompt_scored: 0,
                 blocked: None,
+                capacity_bypasses: 0,
                 pool_lookup: None,
                 pool_lookup_started: None,
                 pool_lookup_reissued: false,
@@ -5316,6 +5317,104 @@ fn prompt_reservations_wait_for_capacity_without_blocking_smaller_requests() {
         assert_eq!(worker.scheduler.free_page_count(), 0);
         assert_eq!(worker.metrics.failed.load(Ordering::Relaxed), 0);
     }
+}
+
+#[test]
+fn capacity_waiter_is_not_starved_by_repeated_smaller_arrivals() {
+    let mut fixture = Fixture::new();
+    fixture.config.contract.cache.page_tokens = 64;
+    fixture.config.prepared_sequence_tokens = 2048;
+    fixture.config.limits.max_sequence_tokens = 2048;
+    fixture.config.limits.pages = 5;
+    let (sender, receiver) = mpsc::channel();
+    // `first` occupies 2 pages; `waiting` needs 4 pages (blocked on capacity);
+    // `small_1` and `small_2` each need 1 page.
+    let (first, mut first_generation) = fixture.incoming(vec![0; 120], 1);
+    let (mut waiting, mut waiting_generation) = fixture.incoming(vec![1; 250], 1);
+    waiting.prompt.conditioning.push(ConditioningEvent {
+        position: 0,
+        identity: [7; 32],
+    });
+    let (small_1, mut small_1_generation) = fixture.incoming(vec![2; 10], 1);
+    let (small_2, mut small_2_generation) = fixture.incoming(vec![3; 10], 1);
+    sender
+        .send(WorkerMessage::Text(vec![first, waiting, small_1, small_2]))
+        .unwrap();
+    let mut worker = fixture.worker(receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(first_generation.admission.try_recv().unwrap().is_ok());
+    assert!(small_1_generation.admission.try_recv().unwrap().is_ok());
+    assert!(matches!(
+        waiting_generation.admission.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    // After one younger bypass, `small_2` is held behind `waiting` even though pages remain free.
+    assert!(matches!(
+        small_2_generation.admission.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    assert_eq!(worker.pending.len(), 2);
+    assert_eq!(worker.scheduler.free_page_count(), 2);
+
+    // Retiring `first` frees 2 pages (4 free total), letting `waiting` admit ahead of `small_2`.
+    let first_handle = worker.active[0].as_ref().unwrap().request;
+    worker.retire(&[first_handle]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(waiting_generation.admission.try_recv().unwrap().is_ok());
+    assert!(matches!(
+        small_2_generation.admission.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    // Once `small_1` retires, `small_2` is admitted into the freed page.
+    let small_1_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .find(|active| active.incoming.prompt.tokens.first() == Some(&2))
+        .unwrap()
+        .request;
+    worker.retire(&[small_1_handle]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(small_2_generation.admission.try_recv().unwrap().is_ok());
+    assert!(worker.pending.is_empty());
+}
+
+#[test]
+fn cancelled_capacity_barrier_waiter_is_reaped_without_blocking_later_requests() {
+    let mut fixture = Fixture::new();
+    fixture.config.contract.cache.page_tokens = 64;
+    fixture.config.prepared_sequence_tokens = 2048;
+    fixture.config.limits.max_sequence_tokens = 2048;
+    fixture.config.limits.pages = 5;
+    let (sender, receiver) = mpsc::channel();
+    let (first, mut first_generation) = fixture.incoming(vec![0; 120], 1);
+    let (mut waiting, waiting_generation) = fixture.incoming(vec![1; 250], 1);
+    waiting.prompt.conditioning.push(ConditioningEvent {
+        position: 0,
+        identity: [8; 32],
+    });
+    let (small_1, mut small_1_generation) = fixture.incoming(vec![2; 10], 1);
+    let (small_2, mut small_2_generation) = fixture.incoming(vec![3; 10], 1);
+    sender
+        .send(WorkerMessage::Text(vec![first, waiting, small_1, small_2]))
+        .unwrap();
+    let mut worker = fixture.worker(receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(first_generation.admission.try_recv().unwrap().is_ok());
+    assert!(small_1_generation.admission.try_recv().unwrap().is_ok());
+    assert!(matches!(
+        small_2_generation.admission.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    // Cancelling the waiter holding the barrier unblocks `small_2` immediately.
+    drop(waiting_generation);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(small_2_generation.admission.try_recv().unwrap().is_ok());
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.metrics.cancelled.load(Ordering::Relaxed), 1);
 }
 
 #[test]
