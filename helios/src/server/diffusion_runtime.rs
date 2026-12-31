@@ -727,6 +727,31 @@ pub struct DiffusionRequest {
     pub total_steps: u32,
     pub seed: u64,
     pub core_parameters: CoreParameters,
+    pub partial_images: u8,
+}
+
+/// Maximum number of intermediate preview images permitted per streaming image request.
+pub const MAX_PARTIAL_IMAGES: u8 = 3;
+
+/// Return the 0-based `partial_image_index` when completed denoise `step` (`1..=total_steps`)
+/// should emit a preview for a request asking for `partial_images` (`0..=3`) intermediate images.
+///
+/// For `k = partial_images.min(total_steps)` in `1..=3`, targets
+/// `((i + 1) * total_steps + k) / (k + 1)` are strictly increasing within `1..=total_steps`.
+pub(crate) fn preview_step_index(step: u32, total_steps: u32, partial_images: u8) -> Option<u8> {
+    if partial_images == 0 || total_steps == 0 || step == 0 || step > total_steps {
+        return None;
+    }
+    let k = u32::from(partial_images.min(MAX_PARTIAL_IMAGES)).min(total_steps);
+    let total = u64::from(total_steps);
+    let k64 = u64::from(k);
+    for i in 0..k {
+        let target = ((u64::from(i + 1) * total + k64) / (k64 + 1)) as u32;
+        if target == step {
+            return Some(i as u8);
+        }
+    }
+    None
 }
 
 /// Decoded `uint8[H, W, C]` (`C = 3` RGB8 or `C = 4` RGBA8) image bytes produced by a `DiffusionDecode` graph.
@@ -738,7 +763,7 @@ pub struct DecodedImage {
     pub bytes: Vec<u8>,
 }
 
-/// Decoded planar `float32[C, S]` audio read back alongside a video decode output.
+/// Decoded planar `float32[C, S]` audio read back from a standalone or video-co-emitted `DiffusionDecode` output.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedAudio {
     pub sample_rate: u32,
@@ -753,12 +778,22 @@ pub struct DecodedVideo {
     pub audio: Option<DecodedAudio>,
 }
 
-/// Progress and completion events delivered for one image or video generation item.
+/// Progress and completion events delivered for one image, video, or audio generation item.
 #[derive(Debug)]
 pub enum DiffusionEvent {
-    Progress { step: u32, total_steps: u32 },
+    Progress {
+        step: u32,
+        total_steps: u32,
+    },
+    Preview {
+        step: u32,
+        total_steps: u32,
+        partial_image_index: u8,
+        image: DecodedImage,
+    },
     Completed(DecodedImage),
     CompletedVideo(DecodedVideo),
+    CompletedAudio(DecodedAudio),
     Error(Error),
 }
 
@@ -859,6 +894,21 @@ pub(super) fn validate_diffusion_requests(
                 ),
             ));
         }
+        if req.partial_images > MAX_PARTIAL_IMAGES {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "partial_images {} must be between 0 and {MAX_PARTIAL_IMAGES}",
+                    req.partial_images
+                ),
+            ));
+        }
+        if req.partial_images > 0 && !catalog.supports_preview_for_resolution(req.resolution_index) {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "partial_images is not supported by this model core",
+            ));
+        }
         if req.prompt_tokens.is_empty() {
             return Err(Error::admission(
                 AdmissionError::Invalid,
@@ -869,6 +919,20 @@ pub(super) fn validate_diffusion_requests(
             return Err(Error::admission(
                 AdmissionError::Context,
                 format!("prompt exceeds prepared diffusion token capacity of {max_prompt}"),
+            ));
+        }
+        let input_vocab = config.contract.input_vocabulary;
+        if req.prompt_tokens.iter().any(|&t| (t as usize) >= input_vocab) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "prompt token exceeds model input vocabulary",
+            ));
+        }
+        let rejected_tokens = &config.contract.frontend.rejected_tokens;
+        if req.prompt_tokens.iter().any(|t| rejected_tokens.contains(t)) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "prompt contains an input token outside the prepared frontend contract",
             ));
         }
         if !req.prompt_positions.is_empty()
@@ -971,7 +1035,7 @@ pub(super) fn build_diffusion_generations(
     for (req, permit) in requests.into_iter().zip(permits) {
         let channel_cap = usize::try_from(req.total_steps)
             .unwrap_or(event_capacity)
-            .saturating_add(4)
+            .saturating_add(usize::from(MAX_PARTIAL_IMAGES) + 2)
             .max(event_capacity);
         let (tx, rx) = async_mpsc::channel(channel_cap);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1107,7 +1171,7 @@ pub(super) fn apply_diffusion_completion(
     if completion.records.iter().any(|record| record.reserved != 0) {
         return Err(Error::execution(
             ExecutionError::Completion,
-            "non-audio diffusion completion record reserved field must be zero",
+            "diffusion completion record reserved field must be zero",
         ));
     }
     scheduler.advance_to(now_ns)?;
@@ -1152,11 +1216,109 @@ pub(super) fn apply_diffusion_completion(
                 if let Some(entry) = active[slot].as_ref()
                     && !entry.incoming.is_cancelled()
                 {
-                    entry.incoming.emit(DiffusionEvent::Progress {
-                        step: event.completed_steps,
-                        total_steps: event.total_steps,
-                    });
-                    scheduler.published_diffusion_output(event.handle, completion.fence)?;
+                    let partial_images = entry.incoming.request.partial_images;
+                    let preview_index = preview_step_index(
+                        event.completed_steps,
+                        event.total_steps,
+                        partial_images,
+                    );
+                    if let Some(partial_image_index) = preview_index {
+                        let preview_result: std::result::Result<DecodedImage, Error> = (|| {
+                            let catalog = scheduler
+                                .diffusion_catalog()
+                                .ok_or_else(|| {
+                                    Error::execution(
+                                        ExecutionError::Completion,
+                                        "completed diffusion lane lacks a diffusion catalog",
+                                    )
+                                })?;
+                            let spec = catalog.preview_output(completion.graph_index).ok_or_else(|| {
+                                Error::execution(
+                                    ExecutionError::Completion,
+                                    "diffusion_denoise completed without declared preview output",
+                                )
+                            })?;
+                            let readback = completion
+                                .outputs
+                                .iter()
+                                .find(|out| out.buffer_name == spec.buffer)
+                                .ok_or_else(|| {
+                                    Error::execution(
+                                        ExecutionError::Completion,
+                                        "diffusion_denoise completed without bound preview output readback",
+                                    )
+                                })?;
+                            let row_bytes = (spec.width as usize)
+                                .checked_mul(spec.height as usize)
+                                .and_then(|px| px.checked_mul(3))
+                                .ok_or_else(|| {
+                                    Error::execution(
+                                        ExecutionError::Completion,
+                                        "diffusion preview image byte length overflow",
+                                    )
+                                })?;
+                            let expected_shape = [
+                                spec.batch_capacity,
+                                spec.height as usize,
+                                spec.width as usize,
+                                3,
+                            ];
+                            let expected_total = spec
+                                .batch_capacity
+                                .checked_mul(row_bytes)
+                                .ok_or_else(|| {
+                                    Error::execution(
+                                        ExecutionError::Completion,
+                                        "diffusion preview buffer byte length overflow",
+                                    )
+                                })?;
+                            if readback.dtype != Dtype::Uint8
+                                || readback.shape != expected_shape
+                                || readback.bytes.len() != expected_total
+                                || event.row >= spec.batch_capacity
+                            {
+                                return Err(Error::execution(
+                                    ExecutionError::Completion,
+                                    "diffusion_denoise preview layout does not match declared contract",
+                                ));
+                            }
+                            let start = event.row * row_bytes;
+                            let end = start + row_bytes;
+                            Ok(DecodedImage {
+                                width: spec.width,
+                                height: spec.height,
+                                channels: 3,
+                                bytes: readback.bytes[start..end].to_vec(),
+                            })
+                        })();
+                        match preview_result {
+                            Ok(image) => {
+                                entry.incoming.emit(DiffusionEvent::Progress {
+                                    step: event.completed_steps,
+                                    total_steps: event.total_steps,
+                                });
+                                entry.incoming.emit(DiffusionEvent::Preview {
+                                    step: event.completed_steps,
+                                    total_steps: event.total_steps,
+                                    partial_image_index,
+                                    image,
+                                });
+                                scheduler.published_diffusion_output(event.handle, completion.fence)?;
+                            }
+                            Err(err) => {
+                                let entry = active[slot].take().unwrap();
+                                let _ = scheduler.cancel_diffusion(entry.handle);
+                                entry.incoming.fail(err);
+                                metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    } else {
+                        entry.incoming.emit(DiffusionEvent::Progress {
+                            step: event.completed_steps,
+                            total_steps: event.total_steps,
+                        });
+                        scheduler.published_diffusion_output(event.handle, completion.fence)?;
+                    }
                 }
             }
             GraphKind::DiffusionDecode => {
@@ -1210,49 +1372,14 @@ pub(super) fn apply_diffusion_completion(
                         continue;
                     }
                     let audio = if let Some(audio_spec) = catalog.audio_output(res_idx).cloned() {
-                        let audio_rb = completion
-                            .outputs
-                            .iter()
-                            .position(|out| out.buffer_name == audio_spec.buffer)
-                            .map(|idx| completion.outputs.swap_remove(idx));
-                        let Some(audio_rb) = audio_rb else {
-                            entry.incoming.fail(Error::execution(
-                                ExecutionError::Completion,
-                                "diffusion_decode completed without bound audio output readback",
-                            ));
-                            metrics.failed.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        };
-                        let expected_audio_shape = [
-                            1,
-                            usize::from(audio_spec.channels),
-                            audio_spec.samples_per_channel,
-                        ];
-                        let expected_audio_bytes = usize::from(audio_spec.channels)
-                            .checked_mul(audio_spec.samples_per_channel)
-                            .and_then(|n| n.checked_mul(4))
-                            .ok_or("diffusion audio output byte length overflow")?;
-                        if audio_rb.dtype != Dtype::Float32
-                            || audio_rb.shape != expected_audio_shape
-                            || audio_rb.bytes.len() != expected_audio_bytes
-                        {
-                            entry.incoming.fail(Error::execution(
-                                ExecutionError::Completion,
-                                "diffusion_decode audio layout does not match declared contract",
-                            ));
-                            metrics.failed.fetch_add(1, Ordering::Relaxed);
-                            continue;
+                        match extract_audio_readback(&mut completion, &audio_spec)? {
+                            Ok(decoded) => Some(decoded),
+                            Err(err) => {
+                                entry.incoming.fail(err);
+                                metrics.failed.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
                         }
-                        let planar: Vec<f32> = audio_rb
-                            .bytes
-                            .chunks_exact(4)
-                            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
-                            .collect();
-                        Some(DecodedAudio {
-                            sample_rate: audio_spec.sample_rate,
-                            channels: audio_spec.channels,
-                            planar,
-                        })
                     } else {
                         None
                     };
@@ -1262,6 +1389,33 @@ pub(super) fn apply_diffusion_completion(
                         entry
                             .incoming
                             .emit(DiffusionEvent::CompletedVideo(DecodedVideo { clip, audio }));
+                        metrics.completed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                if expected_res.is_audio() {
+                    let Some(audio_spec) = catalog.audio_output(res_idx).cloned() else {
+                        entry.incoming.fail(Error::execution(
+                            ExecutionError::Completion,
+                            "diffusion_decode audio variant lacks an audio output specification",
+                        ));
+                        metrics.failed.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    let decoded = match extract_audio_readback(&mut completion, &audio_spec)? {
+                        Ok(decoded) => decoded,
+                        Err(err) => {
+                            entry.incoming.fail(err);
+                            metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    };
+                    if entry.incoming.is_cancelled() {
+                        metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        entry
+                            .incoming
+                            .emit(DiffusionEvent::CompletedAudio(decoded));
                         metrics.completed.fetch_add(1, Ordering::Relaxed);
                     }
                     continue;
@@ -1317,6 +1471,51 @@ pub(super) fn apply_diffusion_completion(
         }
     }
     Ok(())
+}
+
+fn extract_audio_readback(
+    completion: &mut FrameCompletion,
+    audio_spec: &crate::model::AudioOutputSpec,
+) -> Result<std::result::Result<DecodedAudio, Error>> {
+    let audio_rb = completion
+        .outputs
+        .iter()
+        .position(|out| out.buffer_name == audio_spec.buffer)
+        .map(|idx| completion.outputs.swap_remove(idx));
+    let Some(audio_rb) = audio_rb else {
+        return Ok(Err(Error::execution(
+            ExecutionError::Completion,
+            "diffusion_decode completed without bound audio output readback",
+        )));
+    };
+    let expected_audio_shape = [
+        1,
+        usize::from(audio_spec.channels),
+        audio_spec.samples_per_channel,
+    ];
+    let expected_audio_bytes = usize::from(audio_spec.channels)
+        .checked_mul(audio_spec.samples_per_channel)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("diffusion audio output byte length overflow")?;
+    if audio_rb.dtype != Dtype::Float32
+        || audio_rb.shape != expected_audio_shape
+        || audio_rb.bytes.len() != expected_audio_bytes
+    {
+        return Ok(Err(Error::execution(
+            ExecutionError::Completion,
+            "diffusion_decode audio layout does not match declared contract",
+        )));
+    }
+    let planar: Vec<f32> = audio_rb
+        .bytes
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+        .collect();
+    Ok(Ok(DecodedAudio {
+        sample_rate: audio_spec.sample_rate,
+        channels: audio_spec.channels,
+        planar,
+    }))
 }
 
 pub(super) fn fail_diffusion_queues(
@@ -1449,7 +1648,6 @@ pub(crate) trait DiffusionExecutor: 'static {
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn park(&self) -> bool;
     fn outstanding(&self) -> usize;
-    fn is_multi_host(&self) -> bool;
     fn has_async_transfers(&self) -> bool;
     fn synchronize_idle(&self) -> Result<()>;
     fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()>;
@@ -1460,6 +1658,12 @@ pub(crate) trait DiffusionExecutor: 'static {
         current_level: SleepLevel,
         timeout: Duration,
     ) -> Result<Option<WakeOutcome>>;
+    fn coordinates_wake_tuning(&self) -> bool {
+        false
+    }
+    fn replay_wake_tuning(&mut self, _timeout: Duration) -> Result<()> {
+        Ok(())
+    }
     fn close(&mut self) -> Shutdown;
 }
 
@@ -1499,10 +1703,6 @@ impl DiffusionExecutor for RankExecutor {
         RankExecutor::outstanding(self)
     }
 
-    fn is_multi_host(&self) -> bool {
-        RankExecutor::is_multi_host(self)
-    }
-
     fn has_async_transfers(&self) -> bool {
         RankExecutor::manifest(self).async_transfers.is_some()
     }
@@ -1531,119 +1731,61 @@ impl DiffusionExecutor for RankExecutor {
         RankExecutor::wake_peers(self, current_level, timeout)
     }
 
+    fn coordinates_wake_tuning(&self) -> bool {
+        RankExecutor::coordinates_wake_tuning(self)
+    }
+
+    fn replay_wake_tuning(&mut self, timeout: Duration) -> Result<()> {
+        RankExecutor::replay_wake_tuning(self, timeout)
+    }
+
     fn close(&mut self) -> Shutdown {
         RankExecutor::close(self)
     }
 }
 
-const SLEEP_PHASE_MASK: u64 = 0b11;
-const SLEEP_PHASE_AWAKE: u64 = 0;
-const SLEEP_PHASE_TRANSITIONING: u64 = 1;
-const SLEEP_PHASE_SLEEPING: u64 = 2;
+use super::zero_kv_sleep::{
+    AdmissionGate, SLEEP_PHASE_AWAKE, SLEEP_PHASE_MASK, ZeroKvAdminCommand, ZeroKvSleepExecutor,
+    ZeroKvSleepHandles, check_transfer_health_with_phase, collect_async_transfer_health,
+    require_sleep_controller,
+};
+#[cfg(test)]
+use super::zero_kv_sleep::{SLEEP_PHASE_SLEEPING, SLEEP_PHASE_TRANSITIONING, set_sleep_phase};
 
-/// Advance the versioned `(generation << 2) | phase` word atomically so readers cannot
-/// suffer ABA across a complete sleep -> wake cycle.
-fn set_sleep_phase(word: &AtomicU64, target: u64) {
-    let masked = target & SLEEP_PHASE_MASK;
-    let mut prev = word.load(Ordering::Acquire);
-    loop {
-        let next_gen = (prev >> 2).wrapping_add(1);
-        let next = (next_gen << 2) | masked;
-        match word.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return,
-            Err(actual) => prev = actual,
-        }
+type DiffusionAdmissionGate = AdmissionGate<Vec<IncomingDiffusion>>;
+type DiffusionAdminCommand = ZeroKvAdminCommand;
+
+struct DiffusionSleepAdapter<'a, E>(&'a mut E);
+
+impl<E: DiffusionExecutor> ZeroKvSleepExecutor for DiffusionSleepAdapter<'_, E> {
+    fn has_async_transfers(&self) -> bool {
+        self.0.has_async_transfers()
     }
-}
-
-fn require_sleep_controller(
-    slot: &OnceLock<Arc<dyn SleepController>>,
-) -> Result<Arc<dyn SleepController>> {
-    slot.get().cloned().ok_or_else(|| {
-        Error::admission(
-            AdmissionError::Feature,
-            "VMM GPU sleep is not configured for this runtime",
-        )
-    })
-}
-
-/// Evaluate transfer health coherently against the versioned sleep phase word.
-/// If a strict awake check fails while a sleep/wake transition advances the phase
-/// generation, retry against the updated phase rather than reporting a spurious outage.
-fn check_transfer_health_with_phase(
-    phase_word: &AtomicU64,
-    mut check_strict: impl FnMut() -> bool,
-    mut check_fatal_only: impl FnMut() -> bool,
-) -> bool {
-    loop {
-        let before = phase_word.load(Ordering::Acquire);
-        if (before & SLEEP_PHASE_MASK) != SLEEP_PHASE_AWAKE {
-            return check_fatal_only();
-        }
-        if check_strict() {
-            return true;
-        }
-        let after = phase_word.load(Ordering::Acquire);
-        if after == before {
-            return false;
-        }
+    fn synchronize_idle(&self) -> Result<()> {
+        self.0.synchronize_idle()
     }
-}
-
-/// Serializes request enqueueing with the sleep-drain cutoff so every accepted request
-/// is guaranteed to be visible in `receiver` before drain begins, and no new request can
-/// slip past the cutoff while draining or sleeping.
-struct DiffusionAdmissionGate {
-    accepting: bool,
-    sender: mpsc::SyncSender<Vec<IncomingDiffusion>>,
-}
-
-/// Enters `SLEEP_PHASE_TRANSITIONING` and fails closed (staying in `Transitioning`) if
-/// dropped on a fatal error or panic without an explicit `commit` or `rollback`.
-struct PhaseTransitionGuard<'a> {
-    phase: &'a AtomicU64,
-    rollback_to: u64,
-}
-
-impl<'a> PhaseTransitionGuard<'a> {
-    fn enter(phase: &'a AtomicU64, rollback_to: u64) -> Self {
-        set_sleep_phase(phase, SLEEP_PHASE_TRANSITIONING);
-        Self { phase, rollback_to }
+    fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()> {
+        self.0.validate_peers_sleep(level)
     }
-
-    fn commit(self, target: u64) {
-        set_sleep_phase(self.phase, target);
+    fn sleep_peers(&mut self, level: SleepLevel, timeout: Duration) -> Result<Option<SleepOutcome>> {
+        self.0.sleep_peers(level, timeout)
     }
-
-    fn rollback(self) {
-        set_sleep_phase(self.phase, self.rollback_to);
+    fn downgrade_peers(&mut self, timeout: Duration) -> Result<Option<SleepOutcome>> {
+        self.0.downgrade_peers(timeout)
     }
-}
-
-/// Pauses direct request admission and fails closed (staying paused) if dropped on a
-/// fatal error or panic without an explicit `reopen()` after a recoverable rejection.
-struct AdmissionPauseGuard {
-    gate: Arc<Mutex<DiffusionAdmissionGate>>,
-}
-
-impl AdmissionPauseGuard {
-    fn pause(gate: Arc<Mutex<DiffusionAdmissionGate>>) -> Self {
-        gate.lock().unwrap_or_else(|e| e.into_inner()).accepting = false;
-        Self { gate }
-    }
-
-    fn reopen(self) {
-        self.gate.lock().unwrap_or_else(|e| e.into_inner()).accepting = true;
-    }
-}
-
-enum DiffusionAdminCommand {
-    Sleep {
-        level: SleepLevel,
+    fn wake_peers(
+        &mut self,
+        current_level: SleepLevel,
         timeout: Duration,
-        reply: mpsc::SyncSender<Result<super::runtime::SleepReport>>,
-    },
-    Wake(mpsc::SyncSender<Result<super::runtime::WakeReport>>),
+    ) -> Result<Option<WakeOutcome>> {
+        self.0.wake_peers(current_level, timeout)
+    }
+    fn coordinates_wake_tuning(&self) -> bool {
+        self.0.coordinates_wake_tuning()
+    }
+    fn replay_wake_tuning(&mut self, timeout: Duration) -> Result<()> {
+        self.0.replay_wake_tuning(timeout)
+    }
 }
 
 struct DiffusionWorker {
@@ -1725,10 +1867,6 @@ impl DiffusionWorker {
             .and_then(|level| SleepLevel::from_u8(level).ok())
     }
 
-    fn set_sleep_status(&self, status: SleepStatus) {
-        *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner()) = status;
-    }
-
     fn update_metrics(&self) {
         self.metrics.diffusion_scheduler(
             self.scheduler.active_count(),
@@ -1792,6 +1930,9 @@ impl DiffusionWorker {
                 }
             };
             let (handle, prepared) = result;
+            if let Err(ref error) = prepared {
+                worker.note_drain_error(error);
+            }
             let slot = handle.slot as usize;
             if let Some(active) = self
                 .active
@@ -1812,13 +1953,16 @@ impl DiffusionWorker {
                         self.preparing_image = None;
                         let _ = self.scheduler.cancel(handle);
                         let removed = self.active[slot].take().unwrap();
-                        removed.incoming.fail(error);
+                        removed
+                            .incoming
+                            .fail(super::runtime::classify_image_preparation_error(error));
                         self.metrics.failed.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             } else {
                 if self.preparing_image == Some(handle) {
                     self.preparing_image = None;
+                    progress = true;
                 }
                 continue;
             }
@@ -1956,32 +2100,14 @@ impl DiffusionWorker {
         Ok(true)
     }
 
-    fn finish_admin_reply<T: Clone>(
-        &self,
-        reply: mpsc::SyncSender<Result<T>>,
-        outcome: std::thread::Result<Result<T>>,
-    ) -> Result<()> {
-        let result = match outcome {
-            Ok(result) => result,
-            Err(_) => Err(Error::execution(
-                ExecutionError::Worker,
-                "native diffusion worker panicked during admin command",
-            )),
-        };
-        let fatal = result
-            .as_ref()
-            .err()
-            .is_some_and(|error| !matches!(error, Error::Admission(_)));
-        // Clear worker health BEFORE sending or dropping a fatal reply so HTTP handlers
-        // and direct callers never observe stale healthy=true after a partial transition.
-        if fatal {
-            self.healthy.store(false, Ordering::Release);
-        }
-        let _ = reply.send(result.clone());
-        if fatal {
-            result.map(|_| ())
-        } else {
-            Ok(())
+    fn sleep_handles(&self) -> ZeroKvSleepHandles<Vec<IncomingDiffusion>> {
+        ZeroKvSleepHandles {
+            admission_gate: self.admission_gate.clone(),
+            sleep_controller: self.sleep_controller.clone(),
+            sleep_state: self.sleep_state.clone(),
+            sleep_phase: self.sleep_phase.clone(),
+            metrics: self.metrics.clone(),
+            healthy: self.healthy.clone(),
         }
     }
 
@@ -1990,278 +2116,88 @@ impl DiffusionWorker {
         executor: &mut E,
         command: DiffusionAdminCommand,
     ) -> Result<()> {
-        match command {
-            DiffusionAdminCommand::Sleep {
-                level,
-                timeout,
-                reply,
-            } => {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.handle_sleep(executor, level, timeout)
-                }));
-                self.finish_admin_reply(reply, outcome)
-            }
-            DiffusionAdminCommand::Wake(reply) => {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.handle_wake(executor)
-                }));
-                self.finish_admin_reply(reply, outcome)
-            }
-        }
+        let handles = self.sleep_handles();
+        let mut adapter = DiffusionSleepAdapter(executor);
+        handles.handle_admin_command(&mut adapter, command, "diffusion", |exec, timeout| {
+            self.drain_for_sleep(exec.0, timeout)
+        })
     }
 
-    fn commit_sleep_outcome(
-        &self,
-        level: SleepLevel,
-        local: SleepOutcome,
-        peer: Option<SleepOutcome>,
-        transition: PhaseTransitionGuard<'_>,
-    ) -> super::runtime::SleepReport {
-        let reclaimed_bytes = local
-            .reclaimed_bytes
-            .saturating_add(peer.map_or(0, |p| p.reclaimed_bytes));
-        let kept_mapped_bytes = local
-            .kept_mapped_bytes
-            .saturating_add(peer.map_or(0, |p| p.kept_mapped_bytes));
-        let host_backup_bytes = local
-            .host_backup_bytes
-            .saturating_add(peer.map_or(0, |p| p.host_backup_bytes));
-        self.set_sleep_status(SleepStatus {
-            is_sleeping: true,
-            level: Some(level.as_u8()),
-            reclaimed_bytes,
-            kept_mapped_bytes,
-            host_backup_bytes,
-        });
-        transition.commit(SLEEP_PHASE_SLEEPING);
-        super::runtime::SleepReport {
-            level: level.as_u8(),
-            reclaimed_bytes,
-            kept_mapped_bytes,
-            host_backup_bytes,
-            evicted_checkpoints: 0,
-            evicted_pages: 0,
-        }
-    }
-
-    fn handle_sleep<E: DiffusionExecutor>(
+    fn drain_for_sleep<E: DiffusionExecutor>(
         &mut self,
         executor: &mut E,
-        level: SleepLevel,
         timeout: Duration,
-    ) -> Result<super::runtime::SleepReport> {
-        let controller = require_sleep_controller(&self.sleep_controller)?;
-        if executor.is_multi_host() && executor.has_async_transfers() {
+    ) -> Result<()> {
+        let started = Instant::now();
+        if self.drain_incoming().is_break() {
             return Err(Error::admission(
-                AdmissionError::Feature,
-                "GPU sleep for cores declaring Execution.async_transfers is unsupported on multi-host distributed clusters because wake-time startup tuning replay is not yet coordinated across hosts",
+                AdmissionError::Unavailable,
+                "prepared diffusion runtime is stopping",
             ));
         }
-        if let Some(current) = self.sleeping_level() {
-            if current == level {
-                let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
-                return Ok(super::runtime::SleepReport {
-                    level: level.as_u8(),
-                    reclaimed_bytes: status.reclaimed_bytes,
-                    kept_mapped_bytes: status.kept_mapped_bytes,
-                    host_backup_bytes: status.host_backup_bytes,
-                    evicted_checkpoints: 0,
-                    evicted_pages: 0,
-                });
-            }
-            if current == SleepLevel::Level2 && level == SleepLevel::Level1 {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    "server is already sleeping at level 2; wake before sleeping at level 1",
-                ));
-            }
-            // Level 1 -> Level 2 downgrade while already sleeping.
-            controller.validate(level)?;
-            executor.validate_peers_sleep(level)?;
-            let transition =
-                PhaseTransitionGuard::enter(self.sleep_phase.as_ref(), SLEEP_PHASE_SLEEPING);
-            let local = match controller.sleep(level) {
-                Ok(local) => local,
-                Err(err) => {
-                    if matches!(err, Error::Admission(_)) {
-                        transition.rollback();
-                    }
-                    return Err(err);
-                }
-            };
-            let peer = match executor.downgrade_peers(timeout) {
-                Ok(peer) => peer,
-                Err(err) => {
-                    return Err(Error::execution(
-                        ExecutionError::Worker,
-                        format!(
-                            "multi-rank level-1 -> level-2 downgrade failed on peers after rank 0 committed: {err}"
-                        ),
-                    ));
-                }
-            };
-            return Ok(self.commit_sleep_outcome(level, local, peer, transition));
-        }
-        controller.validate(level)?;
-        let started = Instant::now();
-        // Close direct request admission atomically with the enqueue lock before draining so
-        // every request accepted before cutoff completes and no new work can enter during drain.
-        // Admission stays closed by default on fatal errors or panics and reopens only on an
-        // explicit recoverable rejection or successful rollback.
-        let admission_pause = AdmissionPauseGuard::pause(self.admission_gate.clone());
-        let drain_result: Result<()> = (|| {
-            if self.drain_incoming().is_break() {
+        self.reap_cancelled();
+        // Drain all queued/active diffusion requests, image preprocessing, and in-flight frames
+        // before touching VMM mappings. AsyncTransfer checks stay strict while frames run.
+        while !self.waiting.is_empty()
+            || self.active.iter().any(Option::is_some)
+            || self.scheduler.has_active_or_queued()
+            || self.preparing_image.is_some()
+            || executor.outstanding() > 0
+        {
+            if self.stop.load(Ordering::Acquire) {
                 return Err(Error::admission(
                     AdmissionError::Unavailable,
                     "prepared diffusion runtime is stopping",
                 ));
             }
-            self.reap_cancelled();
-            // Drain all queued/active diffusion requests, image preprocessing, and in-flight frames
-            // before touching VMM mappings. AsyncTransfer checks stay strict while frames run.
-            while !self.waiting.is_empty()
-                || self.active.iter().any(Option::is_some)
-                || self.scheduler.has_active_or_queued()
-                || self.preparing_image.is_some()
-                || executor.outstanding() > 0
-            {
-                if self.stop.load(Ordering::Acquire) {
-                    return Err(Error::admission(
-                        AdmissionError::Unavailable,
-                        "prepared diffusion runtime is stopping",
-                    ));
-                }
-                if started.elapsed() >= timeout {
-                    return Err(Error::admission(
-                        AdmissionError::Conflict,
-                        "timed out waiting for active requests to drain before sleep",
-                    ));
-                }
-                self.check_async_transfers()?;
-                let mut progressed = self.complete_image_preparation()?;
-                let ControlFlow::Continue(received) = self.drain_incoming() else {
-                    return Err(Error::admission(
-                        AdmissionError::Unavailable,
-                        "prepared diffusion runtime is stopping",
-                    ));
-                };
-                progressed |= received;
-                progressed |= self.reap_cancelled();
-                progressed |= self.poll_completions(executor)?;
-                let now_ns = super::observation::monotonic_ns();
-                progressed |= self.admit_waiting(now_ns)?;
-                progressed |= self.start_image_preparation()?;
-                progressed |= self.submit_ready(executor)?;
-                self.update_metrics();
-                if !progressed {
-                    if executor.outstanding() > 0 {
-                        if !executor.park() {
-                            std::hint::spin_loop();
-                        }
-                        thread::yield_now();
-                    } else {
-                        let remaining = timeout.saturating_sub(started.elapsed());
-                        if !remaining.is_zero() {
-                            thread::sleep(Duration::from_millis(1).min(remaining));
-                        }
-                    }
-                }
+            if started.elapsed() >= timeout {
+                return Err(Error::admission(
+                    AdmissionError::Conflict,
+                    "timed out waiting for active requests to drain before sleep",
+                ));
             }
+            self.check_async_transfers()?;
+            let mut progressed = self.complete_image_preparation()?;
+            let ControlFlow::Continue(received) = self.drain_incoming() else {
+                return Err(Error::admission(
+                    AdmissionError::Unavailable,
+                    "prepared diffusion runtime is stopping",
+                ));
+            };
+            progressed |= received;
+            progressed |= self.reap_cancelled();
+            progressed |= self.poll_completions(executor)?;
+            let now_ns = super::observation::monotonic_ns();
+            progressed |= self.admit_waiting(now_ns)?;
+            progressed |= self.start_image_preparation()?;
+            progressed |= self.submit_ready(executor)?;
             self.update_metrics();
-            executor.validate_peers_sleep(level)?;
-            executor.synchronize_idle()?;
-            Ok(())
-        })();
-        if let Err(err) = drain_result {
-            if matches!(err, Error::Admission(_)) {
-                admission_pause.reopen();
+            if !progressed {
+                if executor.outstanding() > 0 {
+                    if !executor.park() {
+                        std::hint::spin_loop();
+                    }
+                    thread::yield_now();
+                } else {
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    if !remaining.is_zero() {
+                        thread::sleep(Duration::from_millis(1).min(remaining));
+                    }
+                }
             }
-            return Err(err);
         }
-        let transition = PhaseTransitionGuard::enter(self.sleep_phase.as_ref(), SLEEP_PHASE_AWAKE);
-        let peer = match executor.sleep_peers(level, timeout) {
-            Ok(peer) => peer,
-            Err(err) => {
-                if matches!(err, Error::Admission(_)) {
-                    transition.rollback();
-                    admission_pause.reopen();
-                }
-                return Err(err);
-            }
-        };
-        let local = match controller.sleep(level) {
-            Ok(local) => local,
-            Err(err) => {
-                if matches!(err, Error::Admission(_)) {
-                    if peer.is_some()
-                        && let Err(wake_err) = executor.wake_peers(level, Duration::from_secs(600))
-                    {
-                        return Err(Error::execution(
-                            ExecutionError::Worker,
-                            format!(
-                                "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
-                            ),
-                        ));
-                    }
-                    transition.rollback();
-                    admission_pause.reopen();
-                }
-                return Err(err);
-            }
-        };
-        Ok(self.commit_sleep_outcome(level, local, peer, transition))
-    }
-
-    fn handle_wake<E: DiffusionExecutor>(
-        &mut self,
-        executor: &mut E,
-    ) -> Result<super::runtime::WakeReport> {
-        let controller = require_sleep_controller(&self.sleep_controller)?;
-        let Some(current_level) = self.sleeping_level() else {
-            return Ok(super::runtime::WakeReport { restored_bytes: 0 });
-        };
-        super::runtime::check_async_transfers_fatal_only(&self.metrics)?;
-        let wake_timeout = Duration::from_secs(600);
-        let transition =
-            PhaseTransitionGuard::enter(self.sleep_phase.as_ref(), SLEEP_PHASE_SLEEPING);
-        let peer = match executor.wake_peers(current_level, wake_timeout) {
-            Ok(peer) => peer,
-            Err(err) => {
-                if matches!(err, Error::Admission(_)) {
-                    transition.rollback();
-                }
-                return Err(err);
-            }
-        };
-        let local = match controller.wake() {
-            Ok(local) => local,
-            Err(err) => {
-                if matches!(err, Error::Admission(_)) {
-                    if peer.is_some()
-                        && let Err(resleep_err) = executor.sleep_peers(current_level, wake_timeout)
-                    {
-                        return Err(Error::execution(
-                            ExecutionError::Worker,
-                            format!(
-                                "wake rollback failed to re-sleep already-awake peers after rank 0 rejected ({err}): {resleep_err}"
-                            ),
-                        ));
-                    }
-                    transition.rollback();
-                }
-                return Err(err);
-            }
-        };
-        let restored_bytes = local
-            .restored_bytes
-            .saturating_add(peer.map_or(0, |p| p.restored_bytes));
-        self.set_sleep_status(SleepStatus::default());
-        transition.commit(SLEEP_PHASE_AWAKE);
-        self.admission_gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .accepting = true;
-        Ok(super::runtime::WakeReport { restored_bytes })
+        self.update_metrics();
+        if self
+            .image_preparation
+            .as_ref()
+            .is_some_and(super::runtime::ImagePreparation::has_undrained_work)
+        {
+            return Err(Error::execution(
+                ExecutionError::Drain,
+                "cannot enter VMM GPU sleep after image preparation left a CUDA stream undrained",
+            ));
+        }
+        Ok(())
     }
 
     fn sleep_step<E: DiffusionExecutor>(&mut self, executor: &mut E) -> Result<ControlFlow<()>> {
@@ -2386,24 +2322,6 @@ pub struct DiffusionRuntime {
     sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>>,
     sleep_state: Arc<Mutex<SleepStatus>>,
     sleep_phase: Arc<AtomicU64>,
-}
-
-fn collect_async_transfer_health(
-    manifest: &ExecutionManifest,
-    peers: Option<&RankPeers>,
-) -> Vec<crate::execution::AsyncTransferHealth> {
-    let mut checks = Vec::new();
-    if let Some(health) = &manifest.async_transfers {
-        checks.push(health.clone());
-    }
-    if let Some(RankPeers::Threads(peer_manifests)) = peers {
-        for peer in peer_manifests {
-            if let Some(health) = &peer.async_transfers {
-                checks.push(health.clone());
-            }
-        }
-    }
-    checks
 }
 
 struct PreparedDiffusionStartup {
@@ -2619,8 +2537,15 @@ impl DiffusionRuntime {
                     Error::execution(ExecutionError::Closed, "diffusion runtime stopped")
                 });
                 worker.fail_all(&final_error);
-                worker.image_preparation = None;
+                let mut image_shutdown = Shutdown {
+                    drained: true,
+                    error: None,
+                };
+                if let Some(mut image_preparation) = worker.image_preparation.take() {
+                    image_preparation.close(&mut image_shutdown);
+                }
                 let mut shutdown = executor.close();
+                super::runtime::apply_image_preparation_shutdown(&mut shutdown, image_shutdown);
                 super::runtime::apply_sleep_undrained_shutdown(
                     &mut shutdown,
                     worker.sleep_controller.get(),
@@ -2723,6 +2648,19 @@ impl DiffusionRuntime {
     /// Attach a VMM sleep/wake controller owned by the model loader (single-assignment).
     pub fn attach_sleep_controller(&self, controller: Arc<dyn SleepController>) {
         let _ = self.sleep_controller.set(controller);
+    }
+
+    /// Whether a VMM sleep controller is attached to this runtime.
+    pub fn has_sleep_controller(&self) -> bool {
+        self.sleep_controller.get().is_some()
+    }
+
+    /// Preferred sleep level for this runtime's hardware topology (`Level2` on integrated GPUs,
+    /// `Level1` on discrete GPUs).
+    pub fn default_sleep_level(&self) -> SleepLevel {
+        self.sleep_controller
+            .get()
+            .map_or(SleepLevel::Level1, |c| c.default_sleep_level())
     }
 
     /// Current VMM sleep state sampled without blocking the diffusion worker loop.
@@ -2973,21 +2911,24 @@ pub(crate) mod tests {
         pub(crate) recorded: Arc<Mutex<Vec<RecordedSubmission>>>,
         pub(crate) rgb_generator: Arc<dyn Fn(u32, u32, u64) -> Vec<u8> + Send + Sync>,
         pub(crate) fail_on_kind: Option<GraphKind>,
+        pub(crate) drop_denoise_outputs: Arc<AtomicBool>,
         pub(crate) hold_gates: HashMap<GraphKind, Arc<AtomicBool>>,
         pub(crate) panic_on_submit: bool,
         pub(crate) closed: Arc<AtomicBool>,
-        pub(crate) multi_host: bool,
         pub(crate) async_transfers: bool,
         pub(crate) sync_idle_calls: Arc<std::sync::atomic::AtomicUsize>,
         pub(crate) validate_peers_calls: Arc<std::sync::atomic::AtomicUsize>,
         pub(crate) peer_sleep_calls: Arc<std::sync::atomic::AtomicUsize>,
         pub(crate) peer_downgrade_calls: Arc<std::sync::atomic::AtomicUsize>,
         pub(crate) peer_wake_calls: Arc<std::sync::atomic::AtomicUsize>,
+        pub(crate) replay_wake_tuning_calls: Arc<std::sync::atomic::AtomicUsize>,
+        pub(crate) sleep_wake_log: Option<Arc<Mutex<Vec<&'static str>>>>,
         pub(crate) peer_sleep_outcome: Option<SleepOutcome>,
         pub(crate) peer_sleep_result: Option<Result<Option<SleepOutcome>>>,
         pub(crate) peer_downgrade_result: Option<Result<Option<SleepOutcome>>>,
         pub(crate) peer_wake_outcome: Option<WakeOutcome>,
         pub(crate) peer_wake_result: Option<Result<Option<WakeOutcome>>>,
+        pub(crate) replay_wake_tuning_result: Option<Result<()>>,
         slot_seeds: HashMap<usize, u64>,
     }
 
@@ -3003,21 +2944,24 @@ pub(crate) mod tests {
                 recorded: Arc::new(Mutex::new(Vec::new())),
                 rgb_generator,
                 fail_on_kind: None,
+                drop_denoise_outputs: Arc::new(AtomicBool::new(false)),
                 hold_gates: HashMap::new(),
                 panic_on_submit: false,
                 closed: Arc::new(AtomicBool::new(false)),
-                multi_host: false,
                 async_transfers: false,
                 sync_idle_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 validate_peers_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 peer_sleep_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 peer_downgrade_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 peer_wake_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                replay_wake_tuning_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                sleep_wake_log: None,
                 peer_sleep_outcome: None,
                 peer_sleep_result: None,
                 peer_downgrade_result: None,
                 peer_wake_outcome: None,
                 peer_wake_result: None,
+                replay_wake_tuning_result: None,
                 slot_seeds: HashMap::new(),
             }
         }
@@ -3136,7 +3080,11 @@ pub(crate) mod tests {
             }
             let mut outputs = Vec::new();
             let mut video_outputs = Vec::new();
-            if !graph.output_bindings.is_empty() && !failed {
+            if !graph.output_bindings.is_empty()
+                && !failed
+                && !(graph.kind == GraphKind::DiffusionDenoise
+                    && self.drop_denoise_outputs.load(Ordering::Acquire))
+            {
                 let slot = lanes[0].0;
                 let seed = self.slot_seeds.get(&slot).copied().unwrap_or(0);
                 for binding in &graph.output_bindings {
@@ -3190,9 +3138,22 @@ pub(crate) mod tests {
                             }
                             out
                         } else {
+                            let batch = buf.shape[0];
                             let height = buf.shape[1] as u32;
                             let width = buf.shape[2] as u32;
-                            (self.rgb_generator)(width, height, seed)
+                            if batch <= 1 {
+                                (self.rgb_generator)(width, height, seed)
+                            } else {
+                                let mut out = Vec::with_capacity(buf.nbytes);
+                                for row in 0..batch {
+                                    let row_seed = lanes
+                                        .get(row)
+                                        .and_then(|(s, _)| self.slot_seeds.get(s).copied())
+                                        .unwrap_or(0);
+                                    out.extend_from_slice(&(self.rgb_generator)(width, height, row_seed));
+                                }
+                                out
+                            }
                         };
                         outputs.push(BufferReadback {
                             buffer_name: binding.buffer_name.clone(),
@@ -3231,10 +3192,6 @@ pub(crate) mod tests {
 
         fn outstanding(&self) -> usize {
             self.in_flight.len()
-        }
-
-        fn is_multi_host(&self) -> bool {
-            self.multi_host
         }
 
         fn has_async_transfers(&self) -> bool {
@@ -3279,10 +3236,29 @@ pub(crate) mod tests {
             _timeout: Duration,
         ) -> Result<Option<WakeOutcome>> {
             self.peer_wake_calls.fetch_add(1, Ordering::AcqRel);
+            if let Some(log) = &self.sleep_wake_log {
+                log.lock().unwrap().push("wake_peers");
+            }
             if let Some(result) = self.peer_wake_result.clone() {
                 result
             } else {
                 Ok(self.peer_wake_outcome)
+            }
+        }
+
+        fn coordinates_wake_tuning(&self) -> bool {
+            self.async_transfers && self.peer_sleep_outcome.is_some()
+        }
+
+        fn replay_wake_tuning(&mut self, _timeout: Duration) -> Result<()> {
+            self.replay_wake_tuning_calls.fetch_add(1, Ordering::AcqRel);
+            if let Some(log) = &self.sleep_wake_log {
+                log.lock().unwrap().push("replay_wake_tuning");
+            }
+            if let Some(result) = self.replay_wake_tuning_result.clone() {
+                result
+            } else {
+                Ok(())
             }
         }
 
@@ -3622,6 +3598,9 @@ pub(crate) mod tests {
                     prefix_boundary: None,
                     image_tokens: None,
                 speech: None,
+                reasoning_effort: None,
+                encode: None,
+                transcription: None,
                 },
                 core_parameters: core_params,
                 iteration_bounds: Some(iteration_bounds),
@@ -3673,6 +3652,7 @@ pub(crate) mod tests {
             total_steps: 4,
             seed: 987_654_321,
             core_parameters,
+            partial_images: 0,
         };
 
         // Pack Encode
@@ -3833,6 +3813,7 @@ pub(crate) mod tests {
                 total_steps: 2,
                 seed: 7,
                 core_parameters: BTreeMap::new(),
+                partial_images: 0,
             }])
             .unwrap();
         let event = gens[0].events.recv().await.unwrap();
@@ -3864,7 +3845,8 @@ pub(crate) mod tests {
             Some(crate::model::contract::ImageTokenLayout {
                 feature_token: 1,
                 span: None,
-            });
+            video_feature_token: None,
+        });
 
         let mut next_addr = manifest
             .buffers
@@ -4014,6 +3996,7 @@ pub(crate) mod tests {
             total_steps: 4,
             seed: 42,
             core_parameters: BTreeMap::new(),
+            partial_images: 0,
         };
         let active_edit: Vec<Option<&DiffusionRequest>> = vec![Some(&edit_req), None];
         let image_slots = vec![Some(1), None];
@@ -4060,6 +4043,7 @@ pub(crate) mod tests {
             total_steps: 4,
             seed: 43,
             core_parameters: BTreeMap::new(),
+            partial_images: 0,
         };
         let active_t2i: Vec<Option<&DiffusionRequest>> = vec![Some(&t2i_req), None];
         let no_slots = vec![None, None];
@@ -4109,7 +4093,8 @@ pub(crate) mod tests {
             Some(crate::model::contract::ImageTokenLayout {
                 feature_token: image_pad_id,
                 span: None,
-            });
+            video_feature_token: None,
+        });
 
         let mut next_addr = manifest
             .buffers
@@ -4296,8 +4281,7 @@ pub(crate) mod tests {
                     max_pixels: 1024,
                     position_side: 48,
                     image_token_id: 200,
-                    video_token_id: 201,
-                }),
+                    video_token_id: 201, ..Default::default() }),
                 ImageLimits::for_vision(&config.contract.vision, config.limits.max_sequence_tokens)
                     .unwrap(),
             )
@@ -4432,6 +4416,7 @@ pub(crate) mod tests {
                 total_steps: 2,
                 seed: 51,
                 core_parameters: BTreeMap::new(),
+                partial_images: 0,
             }])
             .unwrap();
 
@@ -4443,11 +4428,14 @@ pub(crate) mod tests {
                     assert_eq!(total_steps, 2);
                     progress_steps.push(step);
                 }
+                DiffusionEvent::Preview { .. } => {}
                 DiffusionEvent::Completed(img) => {
                     decoded = Some(img);
                     break;
                 }
-                DiffusionEvent::CompletedVideo(_) => panic!("unexpected video completion"),
+                DiffusionEvent::CompletedVideo(_) | DiffusionEvent::CompletedAudio(_) => {
+                    panic!("unexpected non-image completion")
+                }
                 DiffusionEvent::Error(err) => panic!("unexpected diffusion error: {err}"),
             }
         }
@@ -4526,6 +4514,7 @@ pub(crate) mod tests {
                 total_steps: 1,
                 seed: 73,
                 core_parameters: BTreeMap::new(),
+                partial_images: 0,
             }])
             .unwrap();
         let mut t2i_decoded = None;
@@ -4613,6 +4602,7 @@ pub(crate) mod tests {
                 total_steps: 2,
                 seed,
                 core_parameters: BTreeMap::new(),
+                partial_images: 0,
             }
         };
 
@@ -4693,9 +4683,11 @@ pub(crate) mod tests {
                         done = Some(img);
                         break;
                     }
-                    DiffusionEvent::Progress { .. } => {}
+                    DiffusionEvent::Progress { .. } | DiffusionEvent::Preview { .. } => {}
                     DiffusionEvent::Error(err) => panic!("unexpected error on req {idx}: {err}"),
-                    DiffusionEvent::CompletedVideo(_) => panic!("unexpected video completion"),
+                    DiffusionEvent::CompletedVideo(_) | DiffusionEvent::CompletedAudio(_) => {
+                    panic!("unexpected non-image completion")
+                }
                 }
             }
             let img = done.expect("expected decoded image");
@@ -4778,6 +4770,7 @@ pub(crate) mod tests {
                 total_steps: 1,
                 seed,
                 core_parameters: BTreeMap::new(),
+                partial_images: 0,
             }
         };
 
@@ -4818,9 +4811,11 @@ pub(crate) mod tests {
                     completed = Some(img);
                     break;
                 }
-                DiffusionEvent::Progress { .. } => {}
+                DiffusionEvent::Progress { .. } | DiffusionEvent::Preview { .. } => {}
                 DiffusionEvent::Error(err) => panic!("survivor failed: {err}"),
-                DiffusionEvent::CompletedVideo(_) => panic!("unexpected video completion"),
+                DiffusionEvent::CompletedVideo(_) | DiffusionEvent::CompletedAudio(_) => {
+                    panic!("unexpected non-image completion")
+                }
             }
         }
         let img = completed.expect("survivor edit must complete after cancellation");
@@ -4921,6 +4916,7 @@ pub(crate) mod tests {
                 total_steps: 2,
                 seed: 19,
                 core_parameters: BTreeMap::new(),
+                partial_images: 0,
             }])
             .unwrap();
 
@@ -4931,9 +4927,11 @@ pub(crate) mod tests {
                     completed = Some(img);
                     break;
                 }
-                DiffusionEvent::Progress { .. } => {}
+                DiffusionEvent::Progress { .. } | DiffusionEvent::Preview { .. } => {}
                 DiffusionEvent::Error(err) => panic!("unexpected RGBA8 diffusion error: {err}"),
-                DiffusionEvent::CompletedVideo(_) => panic!("unexpected video completion"),
+                DiffusionEvent::CompletedVideo(_) | DiffusionEvent::CompletedAudio(_) => {
+                    panic!("unexpected non-image completion")
+                }
             }
         }
         let img = completed.expect("expected RGBA8 decoded image");
@@ -4950,6 +4948,7 @@ pub(crate) mod tests {
         sleep_calls: std::sync::atomic::AtomicUsize,
         wake_calls: std::sync::atomic::AtomicUsize,
         undrained: AtomicBool,
+        defers_wake_tuning: AtomicBool,
         next_sleep_err: Mutex<Option<Error>>,
         next_wake_err: Mutex<Option<Error>>,
     }
@@ -4961,9 +4960,16 @@ pub(crate) mod tests {
                 sleep_calls: std::sync::atomic::AtomicUsize::new(0),
                 wake_calls: std::sync::atomic::AtomicUsize::new(0),
                 undrained: AtomicBool::new(false),
+                defers_wake_tuning: AtomicBool::new(false),
                 next_sleep_err: Mutex::new(None),
                 next_wake_err: Mutex::new(None),
             })
+        }
+
+        fn new_deferred() -> Arc<Self> {
+            let sleep = Self::new();
+            sleep.defers_wake_tuning.store(true, Ordering::Release);
+            sleep
         }
     }
 
@@ -4990,6 +4996,7 @@ pub(crate) mod tests {
                 reclaimed_bytes: outcome.reclaimed_bytes,
                 kept_mapped_bytes: outcome.kept_mapped_bytes,
                 host_backup_bytes: outcome.host_backup_bytes,
+                ..Default::default()
             };
             Ok(outcome)
         }
@@ -5009,6 +5016,10 @@ pub(crate) mod tests {
             *self.status.lock().unwrap()
         }
 
+        fn defers_wake_tuning(&self) -> bool {
+            self.defers_wake_tuning.load(Ordering::Acquire)
+        }
+
         fn has_undrained_work(&self) -> bool {
             self.undrained.load(Ordering::Acquire)
         }
@@ -5024,6 +5035,7 @@ pub(crate) mod tests {
             total_steps: 2,
             seed,
             core_parameters: BTreeMap::new(),
+            partial_images: 0,
         }
     }
 
@@ -5286,7 +5298,84 @@ pub(crate) mod tests {
     fn diffusion_sleep_multi_rank_aggregation_rollbacks_and_undrained_shutdown() {
         let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
 
-        // 1. Multi-host + async_transfers is rejected with Feature error.
+        // 1. Multi-host + async_transfers runs cross-host VMM wake barrier followed by
+        //    replay_wake_tuning, fails closed on replay_wake_tuning failure, and fails closed
+        //    without waking peers on partial rank-0 sleep rejection.
+        {
+            let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let replay_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let log_exec = log.clone();
+            let replay_exec = replay_calls.clone();
+            let exec_manifest = manifest.clone();
+            let runtime = DiffusionRuntime::start_with_executor(
+                &manifest,
+                config.clone(),
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    let mut exec = MockDiffusionExecutor::new(
+                        exec_manifest,
+                        Arc::new(|w, h, _| vec![0u8; (w * h * 3) as usize]),
+                    );
+                    exec.async_transfers = true;
+                    exec.sleep_wake_log = Some(log_exec);
+                    exec.replay_wake_tuning_calls = replay_exec;
+                    exec.peer_sleep_outcome = Some(SleepOutcome {
+                        level: 1,
+                        reclaimed_bytes: 3 << 20,
+                        kept_mapped_bytes: 0,
+                        host_backup_bytes: 2 << 20,
+                    });
+                    exec.peer_wake_outcome = Some(WakeOutcome {
+                        restored_bytes: 3 << 20,
+                    });
+                    Ok(exec)
+                },
+            )
+            .unwrap();
+            struct LoggedSleep {
+                inner: Arc<TestDiffusionSleep>,
+                log: Arc<Mutex<Vec<&'static str>>>,
+            }
+            impl SleepController for LoggedSleep {
+                fn validate(&self, level: SleepLevel) -> Result<()> {
+                    self.inner.validate(level)
+                }
+                fn status(&self) -> SleepStatus {
+                    self.inner.status()
+                }
+                fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+                    self.inner.sleep(level)
+                }
+                fn wake(&self) -> Result<WakeOutcome> {
+                    let out = self.inner.wake()?;
+                    self.log.lock().unwrap().push("local_wake");
+                    Ok(out)
+                }
+                fn defers_wake_tuning(&self) -> bool {
+                    self.inner.defers_wake_tuning()
+                }
+            }
+            let inner = TestDiffusionSleep::new_deferred();
+            runtime.attach_sleep_controller(Arc::new(LoggedSleep {
+                inner: inner.clone(),
+                log: log.clone(),
+            }));
+            let slept = runtime.sleep(SleepLevel::Level1, Duration::from_secs(1)).unwrap();
+            assert_eq!(slept.reclaimed_bytes, (2 << 20) + (3 << 20));
+            let woken = runtime.wake_up().unwrap();
+            assert_eq!(woken.restored_bytes, (2 << 20) + (3 << 20));
+            assert_eq!(
+                *log.lock().unwrap(),
+                vec!["wake_peers", "local_wake", "replay_wake_tuning"]
+            );
+            assert_eq!(replay_calls.load(Ordering::Acquire), 1);
+            assert!(runtime.healthy());
+            assert!(runtime.close().drained);
+        }
+
+        // 1b. Multi-host + async_transfers wake tuning failure fails closed without marking awake.
         {
             let exec_manifest = manifest.clone();
             let runtime = DiffusionRuntime::start_with_executor(
@@ -5300,18 +5389,119 @@ pub(crate) mod tests {
                         exec_manifest,
                         Arc::new(|w, h, _| vec![0u8; (w * h * 3) as usize]),
                     );
-                    exec.multi_host = true;
                     exec.async_transfers = true;
+                    exec.peer_sleep_outcome = Some(SleepOutcome {
+                        level: 1,
+                        reclaimed_bytes: 3 << 20,
+                        kept_mapped_bytes: 0,
+                        host_backup_bytes: 0,
+                    });
+                    exec.peer_wake_outcome = Some(WakeOutcome {
+                        restored_bytes: 3 << 20,
+                    });
+                    exec.replay_wake_tuning_result = Some(Err(Error::execution(
+                        ExecutionError::Worker,
+                        "rank 1 wake tuning graph 0 failed",
+                    )));
                     Ok(exec)
                 },
             )
             .unwrap();
-            runtime.attach_sleep_controller(TestDiffusionSleep::new());
+            runtime.attach_sleep_controller(TestDiffusionSleep::new_deferred());
+            runtime.sleep(SleepLevel::Level1, Duration::from_secs(1)).unwrap();
+            let err = runtime.wake_up().unwrap_err();
+            assert!(matches!(err, Error::Execution(_)), "{err:?}");
+            assert!(runtime.sleep_status().is_sleeping);
+            assert!(!runtime.healthy());
+            assert!(runtime.close().drained);
+        }
+
+        // 1c. Multi-host + async_transfers rank-0 sleep rejection after peers slept fails closed
+        //     without invoking wake_peers on the half-slept peers.
+        {
+            let peer_wake_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let pw = peer_wake_calls.clone();
+            let exec_manifest = manifest.clone();
+            let runtime = DiffusionRuntime::start_with_executor(
+                &manifest,
+                config.clone(),
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    let mut exec = MockDiffusionExecutor::new(
+                        exec_manifest,
+                        Arc::new(|w, h, _| vec![0u8; (w * h * 3) as usize]),
+                    );
+                    exec.async_transfers = true;
+                    exec.peer_wake_calls = pw;
+                    exec.peer_sleep_outcome = Some(SleepOutcome {
+                        level: 1,
+                        reclaimed_bytes: 3 << 20,
+                        kept_mapped_bytes: 0,
+                        host_backup_bytes: 0,
+                    });
+                    Ok(exec)
+                },
+            )
+            .unwrap();
+            let controller = TestDiffusionSleep::new_deferred();
+            *controller.next_sleep_err.lock().unwrap() = Some(Error::admission(
+                AdmissionError::Capacity,
+                "simulated rank-0 backup OOM",
+            ));
+            runtime.attach_sleep_controller(controller);
             let err = runtime
                 .sleep(SleepLevel::Level1, Duration::from_secs(1))
                 .unwrap_err();
-            assert!(matches!(err, Error::Admission(AdmissionError::Feature(_))));
-            assert!(err.to_string().contains("async_transfers"));
+            assert!(matches!(err, Error::Execution(_)), "{err:?}");
+            assert_eq!(peer_wake_calls.load(Ordering::Acquire), 0);
+            assert!(!runtime.healthy());
+            assert!(runtime.close().drained);
+        }
+
+        // 1d. Mismatched wake-tuning deferral between SleepController and DiffusionExecutor
+        //     rejects sleep without mutating state.
+        for (exec_multi_async, ctrl_defers) in [(true, false), (false, true)] {
+            let exec_manifest = manifest.clone();
+            let runtime = DiffusionRuntime::start_with_executor(
+                &manifest,
+                config.clone(),
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    let mut exec = MockDiffusionExecutor::new(
+                        exec_manifest,
+                        Arc::new(|w, h, _| vec![0u8; (w * h * 3) as usize]),
+                    );
+                    exec.async_transfers = exec_multi_async;
+                    if exec_multi_async {
+                        exec.peer_sleep_outcome = Some(SleepOutcome {
+                            level: 1,
+                            reclaimed_bytes: 3 << 20,
+                            kept_mapped_bytes: 0,
+                            host_backup_bytes: 0,
+                        });
+                    }
+                    Ok(exec)
+                },
+            )
+            .unwrap();
+            let controller = if ctrl_defers {
+                TestDiffusionSleep::new_deferred()
+            } else {
+                TestDiffusionSleep::new()
+            };
+            runtime.attach_sleep_controller(controller.clone());
+            let err = runtime
+                .sleep(SleepLevel::Level1, Duration::from_secs(1))
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Admission(AdmissionError::Invalid(_))),
+                "expected invalid admission error for ({exec_multi_async}, {ctrl_defers}), got {err:?}"
+            );
+            assert_eq!(controller.sleep_calls.load(Ordering::Acquire), 0);
             assert!(runtime.healthy());
             assert!(runtime.close().drained);
         }
@@ -5808,5 +5998,687 @@ pub(crate) mod tests {
             ));
             let _ = runtime.close();
         }
+    }
+
+    #[test]
+    fn diffusion_runtime_reports_sleep_controller_presence_and_default_sleep_level() {
+        struct IntegratedDiffusionSleep;
+        impl SleepController for IntegratedDiffusionSleep {
+            fn validate(&self, _level: SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn status(&self) -> SleepStatus {
+                SleepStatus::default()
+            }
+            fn default_sleep_level(&self) -> SleepLevel {
+                SleepLevel::Level2
+            }
+            fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+                Ok(SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: 0,
+                    kept_mapped_bytes: 0,
+                    host_backup_bytes: 0,
+                })
+            }
+            fn wake(&self) -> Result<WakeOutcome> {
+                Ok(WakeOutcome { restored_bytes: 0 })
+            }
+        }
+
+        let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
+
+        // 1. Before attaching a controller: has_sleep_controller is false, default level is Level1.
+        //    After attaching a discrete controller (default Level1): has_sleep_controller is true.
+        {
+            let exec_manifest = manifest.clone();
+            let runtime = DiffusionRuntime::start_with_executor(
+                &manifest,
+                config.clone(),
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    Ok(MockDiffusionExecutor::new(
+                        exec_manifest,
+                        Arc::new(|w, h, _| vec![0u8; (w * h * 3) as usize]),
+                    ))
+                },
+            )
+            .unwrap();
+            assert!(!runtime.has_sleep_controller());
+            assert_eq!(runtime.default_sleep_level(), SleepLevel::Level1);
+            runtime.attach_sleep_controller(TestDiffusionSleep::new());
+            assert!(runtime.has_sleep_controller());
+            assert_eq!(runtime.default_sleep_level(), SleepLevel::Level1);
+            let shutdown = runtime.close();
+            assert!(shutdown.drained);
+        }
+
+        // 2. Integrated GPU controller reports Level2 as default_sleep_level().
+        {
+            let exec_manifest = manifest.clone();
+            let runtime = DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    Ok(MockDiffusionExecutor::new(
+                        exec_manifest,
+                        Arc::new(|w, h, _| vec![0u8; (w * h * 3) as usize]),
+                    ))
+                },
+            )
+            .unwrap();
+            runtime.attach_sleep_controller(Arc::new(IntegratedDiffusionSleep));
+            assert!(runtime.has_sleep_controller());
+            assert_eq!(runtime.default_sleep_level(), SleepLevel::Level2);
+            let shutdown = runtime.close();
+            assert!(shutdown.drained);
+        }
+    }
+
+    pub(crate) fn test_preview_diffusion_manifest_and_config(
+        core_parameters: Vec<CoreParameter>,
+    ) -> (ExecutionManifest, ModelConfig) {
+        let (mut manifest, mut config) = test_diffusion_manifest_and_config(core_parameters);
+        // Attach IMAGE_PREVIEW_RGB_U8 uniformly across all image denoise profiles:
+        // 16x16 b1 & b2 (indices 1 & 2, 8x8 preview) and 32x16 b1 (index 3, 16x8 preview).
+        for (graph_idx, buf_name, addr, w, h) in [
+            (1usize, "preview_16x16_b1", 0x0600_0000usize, 8usize, 8usize),
+            (2usize, "preview_16x16_b2", 0x0700_0000usize, 8usize, 8usize),
+            (3usize, "preview_32x16_b1", 0x0780_0000usize, 16usize, 8usize),
+        ] {
+            let batch = manifest.graphs[graph_idx].batch_capacity;
+            manifest.buffers.push(BufferDescriptor {
+                name: buf_name.into(),
+                address: addr,
+                nbytes: batch * h * w * 3,
+                dtype: Dtype::Uint8,
+                shape: vec![batch, h, w, 3],
+                strides: vec![h * w * 3, w * 3, 3, 1],
+            });
+            manifest.graphs[graph_idx].output_bindings.push(OutputReadback {
+                buffer_name: buf_name.into(),
+                rank_zero_only: true,
+            });
+            config.contract.graphs[graph_idx].outputs.push(OutputBinding {
+                buffer: buf_name.into(),
+                kind: OutputKind::ImagePreviewRgbU8,
+                rate_hz: 0,
+                default_variant: false,
+            });
+        }
+        (manifest, config)
+    }
+
+    #[test]
+    fn preview_step_index_is_strictly_increasing_across_step_and_partial_counts() {
+        for total_steps in 1..=64u32 {
+            assert_eq!(preview_step_index(1, total_steps, 0), None);
+            for partial in 1..=MAX_PARTIAL_IMAGES {
+                let mut emitted = Vec::new();
+                for step in 1..=total_steps {
+                    if let Some(idx) = preview_step_index(step, total_steps, partial) {
+                        emitted.push((step, idx));
+                    }
+                }
+                let expected_count = usize::from(partial).min(total_steps as usize);
+                assert_eq!(emitted.len(), expected_count, "total={total_steps} partial={partial}");
+                for (pos, &(step, idx)) in emitted.iter().enumerate() {
+                    assert_eq!(usize::from(idx), pos);
+                    if pos > 0 {
+                        assert!(step > emitted[pos - 1].0);
+                    }
+                }
+            }
+        }
+        // Extreme u32 total_steps must not overflow.
+        assert_eq!(preview_step_index(u32::MAX, u32::MAX, 3), None);
+        assert_eq!(preview_step_index(u32::MAX / 2 + 1, u32::MAX, 1), Some(0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn image_preview_rgb_catalog_validation_and_batched_per_row_delivery() {
+        let (manifest, config) = test_preview_diffusion_manifest_and_config(Vec::new());
+        let caps = CoreCapabilities::from_contract(&config.contract, &manifest).unwrap();
+        assert!(caps.preview_images);
+        let catalog = DiffusionCatalog::from_contract(&manifest, &config.contract).unwrap();
+        assert!(catalog.supports_preview_for_resolution(0));
+        assert!(catalog.supports_preview_for_resolution(1));
+
+        // 1. Inconsistent preview presence across batch sizes of the same profile fails validation.
+        let mut bad_manifest = manifest.clone();
+        let mut bad_config = config.clone();
+        bad_manifest.graphs[2].output_bindings.clear();
+        bad_config.contract.graphs[2].outputs.clear();
+        assert!(CoreCapabilities::from_contract(&bad_config.contract, &bad_manifest).is_err());
+        assert!(DiffusionCatalog::from_contract(&bad_manifest, &bad_config.contract).is_err());
+
+        // 2. Mismatched preview (width, height) across batch sizes of the same profile fails validation.
+        let mut dim_manifest = manifest.clone();
+        let dim_buf = dim_manifest
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "preview_16x16_b2")
+            .unwrap();
+        dim_buf.shape = vec![2, 4, 4, 3];
+        dim_buf.strides = vec![4 * 4 * 3, 4 * 3, 3, 1];
+        dim_buf.nbytes = 2 * 4 * 4 * 3;
+        assert!(CoreCapabilities::from_contract(&config.contract, &dim_manifest).is_err());
+        assert!(DiffusionCatalog::from_contract(&dim_manifest, &config.contract).is_err());
+
+        // 3. Partial image-profile preview (16x16 has preview, 32x16 omits preview) fails validation.
+        let mut partial_profile_manifest = manifest.clone();
+        let mut partial_profile_config = config.clone();
+        partial_profile_manifest.graphs[3].output_bindings.clear();
+        partial_profile_config.contract.graphs[3].outputs.clear();
+        assert!(
+            CoreCapabilities::from_contract(
+                &partial_profile_config.contract,
+                &partial_profile_manifest
+            )
+            .is_err()
+        );
+
+        // 4. Duplicate IMAGE_PREVIEW_RGB_U8 on one DiffusionDenoise graph fails validation.
+        let mut dup_manifest = manifest.clone();
+        let mut dup_config = config.clone();
+        dup_manifest.buffers.push(BufferDescriptor {
+            name: "preview_dup".into(),
+            address: 0x07c0_0000,
+            nbytes: 8 * 8 * 3,
+            dtype: Dtype::Uint8,
+            shape: vec![1, 8, 8, 3],
+            strides: vec![8 * 8 * 3, 8 * 3, 3, 1],
+        });
+        dup_manifest.graphs[1].output_bindings.push(OutputReadback {
+            buffer_name: "preview_dup".into(),
+            rank_zero_only: true,
+        });
+        dup_config.contract.graphs[1].outputs.push(OutputBinding {
+            buffer: "preview_dup".into(),
+            kind: OutputKind::ImagePreviewRgbU8,
+            rate_hz: 0,
+            default_variant: false,
+        });
+        assert!(CoreCapabilities::from_contract(&dup_config.contract, &dup_manifest).is_err());
+
+        // 5. Declaring IMAGE_PREVIEW_RGB_U8 on a DiffusionDecode graph fails validation.
+        let mut bad_decode_manifest = manifest.clone();
+        let mut bad_decode_config = config.clone();
+        bad_decode_manifest.buffers.push(BufferDescriptor {
+            name: "bad_decode_preview".into(),
+            address: 0x0800_0000,
+            nbytes: 8 * 8 * 3,
+            dtype: Dtype::Uint8,
+            shape: vec![1, 8, 8, 3],
+            strides: vec![8 * 8 * 3, 8 * 3, 3, 1],
+        });
+        bad_decode_manifest.graphs[4].output_bindings.push(OutputReadback {
+            buffer_name: "bad_decode_preview".into(),
+            rank_zero_only: true,
+        });
+        bad_decode_config.contract.graphs[4].outputs.push(OutputBinding {
+            buffer: "bad_decode_preview".into(),
+            kind: OutputKind::ImagePreviewRgbU8,
+            rate_hz: 0,
+            default_variant: false,
+        });
+        assert!(CoreCapabilities::from_contract(&bad_decode_config.contract, &bad_decode_manifest).is_err());
+
+        let drop_denoise = Arc::new(AtomicBool::new(false));
+        let drop_denoise_exec = drop_denoise.clone();
+        let exec_manifest = manifest.clone();
+        let runtime = DiffusionRuntime::start_with_executor(
+            &manifest,
+            config,
+            8,
+            64,
+            DiffusionPolicyConfig::default(),
+            move || {
+                let mut exec = MockDiffusionExecutor::new(
+                    exec_manifest,
+                    Arc::new(|w, h, seed| vec![(seed & 0xff) as u8; (w * h * 3) as usize]),
+                );
+                exec.drop_denoise_outputs = drop_denoise_exec;
+                Ok(exec)
+            },
+        )
+        .unwrap();
+
+        // 6. Batched n=2 generation with partial_images=2 delivers distinct per-row preview bytes.
+        let mut gens = runtime
+            .generate(vec![
+                DiffusionRequest {
+                    prompt_tokens: vec![1, 2],
+                    prompt_positions: Vec::new(),
+                    vision_token_indices: Vec::new(),
+                    vision_images: Vec::new(),
+                    resolution_index: 0,
+                    total_steps: 4,
+                    seed: 0x21,
+                    core_parameters: BTreeMap::new(),
+                    partial_images: 2,
+                },
+                DiffusionRequest {
+                    prompt_tokens: vec![3, 4],
+                    prompt_positions: Vec::new(),
+                    vision_token_indices: Vec::new(),
+                    vision_images: Vec::new(),
+                    resolution_index: 0,
+                    total_steps: 4,
+                    seed: 0x42,
+                    core_parameters: BTreeMap::new(),
+                    partial_images: 2,
+                },
+            ])
+            .unwrap();
+        for (expected_seed, handle) in [0x21u8, 0x42u8].into_iter().zip(gens.iter_mut()) {
+            let mut previews = Vec::new();
+            let mut final_img = None;
+            while let Some(ev) = handle.events.recv().await {
+                match ev {
+                    DiffusionEvent::Progress { .. } => {}
+                    DiffusionEvent::Preview {
+                        step,
+                        total_steps,
+                        partial_image_index,
+                        image,
+                    } => {
+                        assert_eq!(total_steps, 4);
+                        assert_eq!((image.width, image.height, image.channels), (8, 8, 3));
+                        assert!(image.bytes.iter().all(|&b| b == expected_seed));
+                        previews.push((step, partial_image_index));
+                    }
+                    DiffusionEvent::Completed(img) => {
+                        assert_eq!((img.width, img.height, img.channels), (16, 16, 3));
+                        assert!(img.bytes.iter().all(|&b| b == expected_seed));
+                        final_img = Some(img);
+                        break;
+                    }
+                    DiffusionEvent::CompletedVideo(_) => panic!("unexpected video"),
+                    DiffusionEvent::CompletedAudio(_) => panic!("unexpected audio"),
+                    DiffusionEvent::Error(e) => panic!("unexpected error: {e}"),
+                }
+            }
+            assert_eq!(previews, vec![(2, 0), (3, 1)]);
+            assert!(final_img.is_some());
+        }
+
+        // 7. Mid-denoise missing preview readback fails closed via cancel_diffusion without corrupting
+        //    sibling lanes or preventing subsequent reuse and clean drain.
+        let failed_before = runtime.metrics().failed.load(Ordering::Relaxed);
+        drop_denoise.store(true, Ordering::Release);
+        {
+            // Single-lane missing preview readback.
+            let mut single = runtime
+                .generate(vec![DiffusionRequest {
+                    prompt_tokens: vec![1, 2],
+                    prompt_positions: Vec::new(),
+                    vision_token_indices: Vec::new(),
+                    vision_images: Vec::new(),
+                    resolution_index: 0,
+                    total_steps: 4,
+                    seed: 0x11,
+                    core_parameters: BTreeMap::new(),
+                    partial_images: 2,
+                }])
+                .unwrap();
+            let mut saw_error = false;
+            while let Some(ev) = single[0].events.recv().await {
+                match ev {
+                    DiffusionEvent::Progress { .. } => {}
+                    DiffusionEvent::Error(err) => {
+                        assert!(err.to_string().contains("preview output readback"), "{err}");
+                        saw_error = true;
+                        break;
+                    }
+                    other => panic!("unexpected event on missing preview readback: {other:?}"),
+                }
+            }
+            assert!(saw_error);
+            assert_eq!(runtime.metrics().failed.load(Ordering::Relaxed), failed_before + 1);
+        }
+        {
+            // Batched B=2: lane 0 requests partial_images=2 (fails closed mid-denoise),
+            // lane 1 requests partial_images=0 (completes its final image cleanly).
+            let mut batch = runtime
+                .generate(vec![
+                    DiffusionRequest {
+                        prompt_tokens: vec![1, 2],
+                        prompt_positions: Vec::new(),
+                        vision_token_indices: Vec::new(),
+                        vision_images: Vec::new(),
+                        resolution_index: 0,
+                        total_steps: 4,
+                        seed: 0x33,
+                        core_parameters: BTreeMap::new(),
+                        partial_images: 2,
+                    },
+                    DiffusionRequest {
+                        prompt_tokens: vec![3, 4],
+                        prompt_positions: Vec::new(),
+                        vision_token_indices: Vec::new(),
+                        vision_images: Vec::new(),
+                        resolution_index: 0,
+                        total_steps: 4,
+                        seed: 0x55,
+                        core_parameters: BTreeMap::new(),
+                        partial_images: 0,
+                    },
+                ])
+                .unwrap();
+            let mut lane0_err = false;
+            while let Some(ev) = batch[0].events.recv().await {
+                match ev {
+                    DiffusionEvent::Progress { .. } => {}
+                    DiffusionEvent::Error(_) => {
+                        lane0_err = true;
+                        break;
+                    }
+                    other => panic!("lane 0 expected error, got {other:?}"),
+                }
+            }
+            assert!(lane0_err);
+            let mut lane1_img = None;
+            while let Some(ev) = batch[1].events.recv().await {
+                match ev {
+                    DiffusionEvent::Progress { .. } => {}
+                    DiffusionEvent::Completed(img) => {
+                        assert!(img.bytes.iter().all(|&b| b == 0x55));
+                        lane1_img = Some(img);
+                        break;
+                    }
+                    other => panic!("lane 1 expected Completed, got {other:?}"),
+                }
+            }
+            assert!(lane1_img.is_some());
+            assert_eq!(runtime.metrics().failed.load(Ordering::Relaxed), failed_before + 2);
+        }
+
+        // Runtime remains healthy and reusable after mid-denoise preview cancellation.
+        drop_denoise.store(false, Ordering::Release);
+        let mut recovery = runtime
+            .generate(vec![DiffusionRequest {
+                prompt_tokens: vec![5, 6],
+                prompt_positions: Vec::new(),
+                vision_token_indices: Vec::new(),
+                vision_images: Vec::new(),
+                resolution_index: 1,
+                total_steps: 2,
+                seed: 0x77,
+                core_parameters: BTreeMap::new(),
+                partial_images: 1,
+            }])
+            .unwrap();
+        let mut saw_preview = false;
+        let mut saw_final = false;
+        while let Some(ev) = recovery[0].events.recv().await {
+            match ev {
+                DiffusionEvent::Progress { .. } => {}
+                DiffusionEvent::Preview { image, .. } => {
+                    assert_eq!((image.width, image.height, image.channels), (16, 8, 3));
+                    saw_preview = true;
+                }
+                DiffusionEvent::Completed(img) => {
+                    assert_eq!((img.width, img.height, img.channels), (32, 16, 3));
+                    saw_final = true;
+                    break;
+                }
+                other => panic!("unexpected recovery event: {other:?}"),
+            }
+        }
+        assert!(saw_preview && saw_final);
+
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+    }
+
+    pub(crate) fn test_standalone_diffusion_audio_manifest_and_config(
+        core_parameters: Vec<CoreParameter>,
+    ) -> (ExecutionManifest, ModelConfig) {
+        let (mut manifest, mut config) = test_diffusion_manifest_and_config(core_parameters);
+        manifest.buffers.retain(|b| !b.name.starts_with("rgb_"));
+
+        let samples_short = 64usize;
+        let samples_long = 128usize;
+        manifest.buffers.push(BufferDescriptor {
+            name: "audio_short".into(),
+            address: 0x0600_0000,
+            nbytes: 2 * samples_short * 4,
+            dtype: Dtype::Float32,
+            shape: vec![1, 2, samples_short],
+            strides: vec![2 * samples_short, samples_short, 1],
+        });
+        manifest.buffers.push(BufferDescriptor {
+            name: "audio_long".into(),
+            address: 0x0700_0000,
+            nbytes: 2 * samples_long * 4,
+            dtype: Dtype::Float32,
+            shape: vec![1, 2, samples_long],
+            strides: vec![2 * samples_long, samples_long, 1],
+        });
+
+        manifest.graphs[4].name = "decode_audio_short".into();
+        manifest.graphs[4].kind = GraphKind::DiffusionDecode;
+        manifest.graphs[4].batch_capacity = 1;
+        manifest.graphs[4].output_bindings = vec![OutputReadback {
+            buffer_name: "audio_short".into(),
+            rank_zero_only: true,
+        }];
+        manifest.graphs[5].name = "decode_audio_long".into();
+        manifest.graphs[5].kind = GraphKind::DiffusionDecode;
+        manifest.graphs[5].batch_capacity = 1;
+        manifest.graphs[5].output_bindings = vec![OutputReadback {
+            buffer_name: "audio_long".into(),
+            rank_zero_only: true,
+        }];
+
+        config.contract.graphs[4].graph = "decode_audio_short".into();
+        config.contract.graphs[4].outputs = vec![OutputBinding {
+            buffer: "audio_short".into(),
+            kind: OutputKind::AudioPcmF32,
+            rate_hz: 24_000,
+            default_variant: true,
+        }];
+        config.contract.graphs[5].graph = "decode_audio_long".into();
+        config.contract.graphs[5].outputs = vec![OutputBinding {
+            buffer: "audio_long".into(),
+            kind: OutputKind::AudioPcmF32,
+            rate_hz: 24_000,
+            default_variant: false,
+        }];
+        (manifest, config)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standalone_diffusion_audio_catalog_runtime_and_cancellation() {
+        let (manifest, config) = test_standalone_diffusion_audio_manifest_and_config(Vec::new());
+        let caps = CoreCapabilities::from_contract(&config.contract, &manifest).unwrap();
+        assert!(caps.serves_audio_speech());
+        assert!(caps.default_streaming_audio_output().is_none());
+        let default_audio = caps.default_diffusion_audio_output().unwrap();
+        assert_eq!(default_audio.graph_name, "decode_audio_short");
+        assert_eq!(default_audio.sample_rate, 24_000);
+        assert_eq!(default_audio.channels, 2);
+        assert_eq!(default_audio.max_samples_per_step, 64);
+
+        let catalog = DiffusionCatalog::from_contract(&manifest, &config.contract).unwrap();
+        assert!(catalog.has_audio_variants());
+        assert_eq!(catalog.image_variant_count, 0);
+        assert_eq!(catalog.default_audio_resolution, Some(0));
+        assert_eq!(catalog.resolutions.len(), 2);
+        assert!(catalog.resolutions[0].is_audio());
+        assert!(catalog.resolutions[1].is_audio());
+
+        // validate_diffusion_requests rejects out-of-vocabulary and rejected_tokens centrally.
+        let mut guard_config = config.clone();
+        guard_config.contract.input_vocabulary = 100;
+        guard_config.contract.frontend.rejected_tokens.push(7);
+        assert!(matches!(
+            validate_diffusion_requests(
+                &catalog,
+                &guard_config,
+                &[DiffusionRequest {
+                    prompt_tokens: vec![1, 100],
+                    prompt_positions: Vec::new(),
+                    vision_token_indices: Vec::new(),
+                    vision_images: Vec::new(),
+                    resolution_index: 0,
+                    total_steps: 2,
+                    seed: 1,
+                    core_parameters: BTreeMap::new(),
+                    partial_images: 0,
+                }],
+            ),
+            Err(Error::Admission(AdmissionError::Invalid(_)))
+        ));
+        assert!(matches!(
+            validate_diffusion_requests(
+                &catalog,
+                &guard_config,
+                &[DiffusionRequest {
+                    prompt_tokens: vec![1, 7],
+                    prompt_positions: Vec::new(),
+                    vision_token_indices: Vec::new(),
+                    vision_images: Vec::new(),
+                    resolution_index: 0,
+                    total_steps: 2,
+                    seed: 1,
+                    core_parameters: BTreeMap::new(),
+                    partial_images: 0,
+                }],
+            ),
+            Err(Error::Admission(AdmissionError::Invalid(_)))
+        ));
+
+        // Duplicate diffusion audio variant geometry at the same batch_capacity must be rejected.
+        let mut dup_manifest = manifest.clone();
+        let mut dup_config = config.clone();
+        let dup_buf = dup_manifest
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "audio_long")
+            .unwrap();
+        dup_buf.shape = vec![1, 2, 64];
+        dup_buf.strides = vec![128, 64, 1];
+        dup_buf.nbytes = 2 * 64 * 4;
+        assert!(DiffusionCatalog::from_contract(&dup_manifest, &dup_config.contract).is_err());
+        dup_config.contract.graphs[5].outputs[0].rate_hz = 48_000;
+        assert!(DiffusionCatalog::from_contract(&dup_manifest, &dup_config.contract).is_ok());
+
+        let denoise_gate = Arc::new(AtomicBool::new(true));
+        let gate_for_exec = denoise_gate.clone();
+        let exec_manifest = manifest.clone();
+        let runtime = DiffusionRuntime::start_with_executor(
+            &manifest,
+            config,
+            8,
+            32,
+            DiffusionPolicyConfig::default(),
+            move || {
+                let mut exec =
+                    MockDiffusionExecutor::new(exec_manifest, Arc::new(|_, _, _| Vec::new()));
+                exec.hold_gates
+                    .insert(GraphKind::DiffusionDenoise, gate_for_exec);
+                Ok(exec)
+            },
+        )
+        .unwrap();
+
+        let mut gens = runtime
+            .generate(vec![DiffusionRequest {
+                prompt_tokens: vec![1, 2, 3],
+                prompt_positions: Vec::new(),
+                vision_token_indices: Vec::new(),
+                vision_images: Vec::new(),
+                resolution_index: 0,
+                total_steps: 2,
+                seed: 7,
+                core_parameters: BTreeMap::new(),
+                partial_images: 0,
+            }])
+            .unwrap();
+        let mut handle = gens.pop().unwrap();
+        let mut progress_steps = Vec::new();
+        let mut decoded = None;
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                DiffusionEvent::Progress { step, total_steps } => {
+                    assert_eq!(total_steps, 2);
+                    progress_steps.push(step);
+                }
+                DiffusionEvent::CompletedAudio(audio) => {
+                    decoded = Some(audio);
+                    break;
+                }
+                DiffusionEvent::Completed(_)
+                | DiffusionEvent::CompletedVideo(_)
+                | DiffusionEvent::Preview { .. } => {
+                    panic!("unexpected non-audio completion")
+                }
+                DiffusionEvent::Error(err) => panic!("unexpected diffusion audio error: {err}"),
+            }
+        }
+        assert_eq!(progress_steps, vec![1, 2]);
+        let audio = decoded.expect("expected CompletedAudio event");
+        assert_eq!(audio.sample_rate, 24_000);
+        assert_eq!(audio.channels, 2);
+        assert_eq!(audio.planar.len(), 128);
+        assert!((audio.planar[1] - (0.05f32.sin() * 0.25)).abs() < 1e-6);
+
+        // Cancel a request held during DiffusionDenoise, release the gate, and confirm a follow-on succeeds.
+        denoise_gate.store(false, Ordering::Release);
+        let cancelled = runtime
+            .generate(vec![DiffusionRequest {
+                prompt_tokens: vec![4, 5],
+                prompt_positions: Vec::new(),
+                vision_token_indices: Vec::new(),
+                vision_images: Vec::new(),
+                resolution_index: 1,
+                total_steps: 2,
+                seed: 9,
+                core_parameters: BTreeMap::new(),
+                partial_images: 0,
+            }])
+            .unwrap()
+            .pop()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(cancelled);
+        denoise_gate.store(true, Ordering::Release);
+
+        let mut follow_on = runtime
+            .generate(vec![DiffusionRequest {
+                prompt_tokens: vec![6, 7],
+                prompt_positions: Vec::new(),
+                vision_token_indices: Vec::new(),
+                vision_images: Vec::new(),
+                resolution_index: 1,
+                total_steps: 2,
+                seed: 11,
+                core_parameters: BTreeMap::new(),
+                partial_images: 0,
+            }])
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut follow_audio = None;
+        while let Some(ev) = follow_on.events.recv().await {
+            if let DiffusionEvent::CompletedAudio(audio) = ev {
+                follow_audio = Some(audio);
+                break;
+            }
+        }
+        let follow_audio = follow_audio.expect("follow-on diffusion audio must complete");
+        assert_eq!(follow_audio.planar.len(), 256);
+
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
     }
 }

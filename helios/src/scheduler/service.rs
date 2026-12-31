@@ -330,7 +330,7 @@ impl RequestScheduler {
         };
         if policy::terminal_cleanup(request) {
             for &batch in self.costs.batches(GraphKind::Snapshot) {
-                consider(GraphKind::Snapshot, batch, 1, 0.0, true);
+                consider(GraphKind::Snapshot, batch, 1, 0.0, !request.prefill_only);
             }
         } else if prefill {
             let start = request.consumed_tokens as usize;
@@ -430,6 +430,9 @@ impl RequestScheduler {
                     let mut narrowest = [usize::MAX; REQUEST_LANES + 1];
                     let mut counted_work = 0;
                     for &(capacity, batch, width) in &self.mixed_prefill_catalog {
+                        if !self.mixed_allows_prompt(request, batch, width, capacity) {
+                            continue;
+                        }
                         let work = self.prefill_work_from(request, start, capacity, cut);
                         if work == 0 {
                             continue;

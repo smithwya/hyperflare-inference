@@ -75,9 +75,13 @@ class _Invocation:
         for position, mutable, index, view in self.operands:
             tensor = writes[index] if mutable else reads[index]
             if view is not None:
-                dtype, shape, stride, offset = view
+                dtype, shape, stride, offset, is_conj, is_neg = view if len(view) == 6 else (*view, False, False)
                 tensor = tensor.view(dtype)
                 tensor = tensor.as_strided(shape, stride, tensor.storage_offset() + offset)
+                if is_conj:
+                    tensor = torch.ops.aten._conj.default(tensor)
+                if is_neg:
+                    tensor = torch.ops.aten._neg_view.default(tensor)
             leaves[position] = tensor
         args, kwargs = tree_unflatten(leaves, self.tree)
         self.target(*args, **kwargs)
@@ -269,6 +273,50 @@ class CompiledForward:
             _INVOCATIONS.reset(token)
 
 
+def _resolve_forward_cuda_device(module, inputs):
+    """Resolve the single CUDA device referenced by a compiled forward, or fall back to current."""
+    devices = set()
+
+    def _collect(value):
+        if isinstance(value, torch.Tensor) and value.device.type == 'cuda':
+            devices.add(value.device)
+        elif isinstance(value, torch.device) and value.type == 'cuda':
+            devices.add(value)
+        return value
+
+    for tensor in inputs:
+        _collect(tensor)
+    for node in module.graph.nodes:
+        torch.fx.node.map_aggregate(node.args, _collect)
+        torch.fx.node.map_aggregate(node.kwargs, _collect)
+        torch.fx.node.map_aggregate(node.meta.get('val'), _collect)
+    resolved = {
+        torch.device('cuda', torch.cuda.current_device()) if dev.index is None else dev
+        for dev in devices
+    }
+    if len(resolved) > 1:
+        names = ', '.join(sorted(map(str, resolved)))
+        raise ValueError(f'compiled forwards require at most one CUDA device, got {names}')
+    if len(resolved) == 1:
+        return next(iter(resolved))
+    return torch.device('cuda', torch.cuda.current_device())
+
+
+@contextmanager
+def _cuda_device_context(device):
+    """Bind ``device`` as current CUDA device when CUDA is initialized and the ordinal exists."""
+    if (
+        device.type == 'cuda'
+        and torch.cuda.is_initialized()
+        and device.index is not None
+        and 0 <= device.index < torch.cuda.device_count()
+    ):
+        with torch.cuda.device(device):
+            yield
+    else:
+        yield
+
+
 def _compile_module(module, calls, owner, output_tree):
     import copy
 
@@ -295,6 +343,7 @@ def _compile_module(module, calls, owner, output_tree):
     # Placeholders and runtime operands must retain the same order.
     inputs.reverse()
     module = torch.fx.GraphModule({}, graph)
+    target_device = _resolve_forward_cuda_device(module, inputs)
     storages = {}
     metadata = []
     for tensor in inputs:
@@ -302,32 +351,34 @@ def _compile_module(module, calls, owner, output_tree):
         alias = storages.setdefault(storage, len(storages))
         metadata.append((tuple(tensor.shape), tensor.stride(), tensor.storage_offset(),
                          tensor.untyped_storage().nbytes(), tensor.dtype, tensor.device.type,
-                         tensor.requires_grad, alias))
+                         tensor.requires_grad, alias, tensor.is_conj(), tensor.is_neg()))
     cache_graph = copy.deepcopy(module.graph)
     def portable_device(value):
         return torch.device(value.type) if isinstance(value, torch.device) else value
     for node in cache_graph.nodes:
         node.args = torch.fx.node.map_aggregate(node.args, portable_device)
         node.kwargs = torch.fx.node.map_aggregate(node.kwargs, portable_device)
+    from ignition.runtime_patches.dynamo import cuda_hardware_geometry_key
+
     cache_code = torch.fx.GraphModule({}, cache_graph).code
     key = hashlib.sha256(pickle.dumps(('compiled-forward-portable-device-v1', cache_code, metadata, _OPTIONS, torch_key(),
-        runtime_patches.identity(),
-        torch.cuda.get_device_capability(), torch.cuda.get_device_name()))).hexdigest()
+        runtime_patches.identity(), cuda_hardware_geometry_key(target_device)))).hexdigest()
     path = DEFAULT_CACHE_ROOT / 'compiled' / (key + '.bin')
     cache_hit = path.is_file()
     if cache_hit:
         with path.open('rb') as file:
             original, serialized = pickle.load(file)
-        with bind_device(torch.device('cuda', torch.cuda.current_device())), _artifact_kernel_table():
+        with bind_device(target_device), _artifact_kernel_table():
             artifact, _ = _load_inductor(serialized, original)
     else:
-        with _compiler_recursion(module):
+        with _cuda_device_context(target_device), _compiler_recursion(module):
             artifact = standalone_compile(module, inputs, dynamic_shapes='from_example_inputs',
                 options={'config_patches': _OPTIONS}, aot=True, donate_graph_module=True)
     token = _INVOCATIONS.set(calls)
     try:
         # Warm caller-owned state on both paths so TP ranks issue equal collectives.
-        artifact(*inputs)
+        with _cuda_device_context(target_device):
+            artifact(*inputs)
     finally:
         _INVOCATIONS.reset(token)
     if not cache_hit:
@@ -335,7 +386,7 @@ def _compile_module(module, calls, owner, output_tree):
         with _artifact_kernel_table():
             serialized = artifact.serialize()
         from torch._inductor.codecache import write_atomic
-        write_atomic(path, pickle.dumps((torch.device('cuda', torch.cuda.current_device()), serialized)))
+        write_atomic(path, pickle.dumps((target_device, serialized)))
     return CompiledForward(artifact, inputs, calls, owner, output_tree, cache_hit)
 
 
@@ -653,7 +704,8 @@ def _lower_storage(module):
                 array.append(base if base is not None else arg)
             begin = regions[key][0] if key in bases else 0
             descriptor = (value.dtype, tuple(map(int, value.shape)), tuple(map(int, value.stride())),
-                          int(value.storage_offset()) - begin // value.element_size()) if base is not None else None
+                          int(value.storage_offset()) - begin // value.element_size(),
+                          value.is_conj(), value.is_neg()) if base is not None else None
             operands.append((position, mutable, indices[identity], descriptor))
             leaves[position] = None
         invocation = _Invocation(target, leaves, tree, operands, integer_positions)
@@ -699,6 +751,10 @@ def _lower_storage(module):
             else:
                 view = graph.call_function(torch.ops.aten.as_strided.default,
                     (typed, shape, stride, offset))
+            if value.is_conj():
+                view = graph.call_function(torch.ops.aten._conj.default, (view,))
+            if value.is_neg():
+                view = graph.call_function(torch.ops.aten._neg_view.default, (view,))
         node.replace_all_uses_with(view)
         graph.erase_node(node)
     for node, consumers in materialize.items():

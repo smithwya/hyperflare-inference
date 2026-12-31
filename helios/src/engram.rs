@@ -10,6 +10,8 @@ mod cache;
 #[cfg(unix)]
 mod prepared;
 mod reader;
+#[cfg(all(target_os = "linux", feature = "runtime-core"))]
+pub(crate) use reader::populate_resident_range;
 #[cfg(target_os = "linux")]
 mod shared_resident;
 #[cfg(target_os = "linux")]
@@ -65,6 +67,8 @@ pub(crate) struct Stats {
     resident_scale_bytes: AtomicU64,
     disk_reads: AtomicU64,
     disk_bytes: AtomicU64,
+    // Completion deadlines need successful reads before the lane flushes its submission metrics.
+    disk_progress: AtomicU64,
     disk_plan_ns: AtomicU64,
     disk_submit_ns: AtomicU64,
     disk_wait_ns: AtomicU64,
@@ -74,6 +78,16 @@ pub(crate) struct Stats {
 }
 
 impl Stats {
+    pub(crate) fn disk_progress(&self) -> u64 {
+        self.disk_progress.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_disk_progress(&self, completed: u64) {
+        if completed != 0 {
+            self.disk_progress.fetch_add(completed, Ordering::Relaxed);
+        }
+    }
+
     fn record_gather(
         &self,
         count: u64,
@@ -361,7 +375,7 @@ pub fn format_promotion_threshold(bytes: u64) -> String {
 }
 
 /// Summary of whole-table RAM promotion across local auxiliary embedding rank groups.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct EngramPromotionSummary {
     /// Number of auxiliary embedding tables kept fully in RAM across local rank groups.
     pub resident_tables: usize,
@@ -884,6 +898,23 @@ struct AdvisoryMailbox {
 }
 
 impl AdvisoryMailbox {
+    fn new(address: usize, nbytes: usize, max_rows: usize) -> Result<Self> {
+        let required = max_rows
+            .checked_add(2)
+            .and_then(|slots| slots.checked_mul(std::mem::size_of::<i64>()))
+            .ok_or("n-gram prefetch mailbox exceeds host range")?;
+        if nbytes < required {
+            return Err("n-gram prefetch mailbox is smaller than declared capacity".into());
+        }
+        // Graph selection can shrink the snapshot, but the publisher uses the physical tail.
+        Ok(Self {
+            address,
+            count: address + nbytes - 16,
+            flag: address + nbytes - 8,
+            max_rows,
+        })
+    }
+
     /// Snapshot advisory row IDs published for `sequence` into `out`.
     fn append_snapshot(self, sequence: u64, out: &mut Vec<i64>) {
         let ready = unsafe { &*(self.flag as *const AtomicU64) };
@@ -1033,10 +1064,10 @@ fn wait_backoff(spins: &mut u32) {
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 const PUBLISHED_WAIT_LIMIT_US: u64 = 100;
 
-/// Counter ticks of one `WFET` park in `wait_published_*`, or 0 when the readers yield instead:
-/// parking needs FEAT_WFxT and a generic timer of at least 10 kHz (a `PUBLISHED_WAIT_LIMIT_US`
-/// deadline of zero ticks would end every park at once). CNTFRQ is 32 bits wide, so the product
-/// cannot overflow.
+/// Counter ticks of one `WFET` park in `wait_published_*`, or 0 when `WFET` parking is
+/// unavailable: `WFET` parking needs FEAT_WFxT and a generic timer of at least 10 kHz (a
+/// `PUBLISHED_WAIT_LIMIT_US` deadline of zero ticks would end every park at once). CNTFRQ is 32
+/// bits wide, so the product cannot overflow.
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 fn published_park_ticks() -> u64 {
     use crate::execution::host_wait;
@@ -1046,12 +1077,24 @@ fn published_park_ticks() -> u64 {
     host_wait::frequency() * PUBLISHED_WAIT_LIMIT_US / 1_000_000
 }
 
+/// Whether Linux aarch64 `WFE` + `EVTSTRM` parking is eligible when `FEAT_WFxT` is absent:
+/// requires `EVTSTRM` and a generic timer of at least 10 kHz (matching `published_park_ticks`'s
+/// floor, since `EVTSTRM` is derived from `CNTVCT`).
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+fn published_wfe_available() -> bool {
+    use crate::execution::host_wait;
+    !host_wait::wfxt_available()
+        && host_wait::evtstrm_available()
+        && host_wait::frequency() >= 10_000
+}
+
 /// Test-only count of the `wait_published_*` steps a thread takes after the spin phase.
 #[cfg(test)]
 #[derive(Default)]
 struct PublishedProbe {
     steps: AtomicU64,
-    /// Steps that took a hardware-wait park branch (`WFET` on aarch64, `MWAITX`/`UMWAIT` on x86_64).
+    /// Steps that took a hardware-wait park branch (`WFET` or `WFE` on Linux aarch64,
+    /// `MWAITX`/`UMWAIT` on Linux x86_64).
     parks: AtomicU64,
 }
 
@@ -1073,9 +1116,11 @@ fn probe_published(count: impl Fn(&PublishedProbe) -> u64) {
 
 /// Shared step of `wait_published_u64` and `wait_published_u32`. Spins like `wait_backoff` first.
 /// After that, on Linux aarch64 with FEAT_WFxT and a generic timer of at least 10 kHz, it calls
-/// `park` with the absolute deadline of one `WFET` park on the caller's word; elsewhere it yields.
+/// `park(Some(deadline))` for one `WFET` park on the caller's word; on Linux aarch64 without
+/// FEAT_WFxT but with EVTSTRM and a generic timer of at least 10 kHz, it calls `park(None)` to
+/// park in `WFE` bounded by the architectural event stream; elsewhere it yields.
 #[inline]
-fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
+fn published_wait_step(spins: &mut u32, park: impl FnOnce(Option<u64>)) {
     if *spins < SPIN_ROUNDS {
         std::hint::spin_loop();
         *spins += 1;
@@ -1086,16 +1131,23 @@ fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     {
         let ticks = published_park_ticks();
-        if ticks != 0 {
-            #[cfg(test)]
-            probe_published(|probe| probe.parks.fetch_add(1, Ordering::Relaxed));
-            park(crate::execution::host_wait::ticks().saturating_add(ticks));
+        let deadline = if ticks != 0 {
+            Some(crate::execution::host_wait::ticks().saturating_add(ticks))
+        } else if published_wfe_available() {
+            None
+        } else {
+            thread::yield_now();
             return;
-        }
+        };
+        #[cfg(test)]
+        probe_published(|probe| probe.parks.fetch_add(1, Ordering::Relaxed));
+        park(deadline);
     }
     #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
-    let _ = park;
-    thread::yield_now();
+    {
+        let _ = park;
+        thread::yield_now();
+    }
 }
 
 /// Shared Linux x86_64 hardware-wait fast path for `wait_published_u64` and `wait_published_u32`.
@@ -1123,11 +1175,12 @@ fn try_wait_published_x86(spins: &mut u32, park: impl FnOnce()) -> bool {
 }
 
 /// One wait step for a 64-bit word the graph publishes from the GPU, after the caller saw `seen`.
-/// Past the spin phase, where hardware parking is available (`WFET` on Linux aarch64 or
-/// `MWAITX`/`UMWAIT` on Linux x86_64), it parks with the monitor armed on `word`; the park returns
-/// at once if the whole word already differs from `seen`, and otherwise when a store may have
-/// changed it or the bounded timeout passes. Elsewhere it yields. It never decides readiness: the
-/// caller reloads the word with Acquire and rechecks cancellation after every step.
+/// Past the spin phase, where hardware parking is available (`WFET` or `WFE` with `EVTSTRM` on
+/// Linux aarch64, or `MWAITX`/`UMWAIT` on Linux x86_64), it parks with the monitor armed on
+/// `word`; the park returns at once if the whole word already differs from `seen`, and otherwise
+/// when a store may have changed it or the bounded timeout / event stream fires. Elsewhere it
+/// yields. It never decides readiness: the caller reloads the word with Acquire and rechecks
+/// cancellation after every step.
 #[inline]
 fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -1138,12 +1191,18 @@ fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
     }
     published_wait_step(spins, |deadline| {
         // SAFETY: `word` borrows a live AtomicU64, so it stays allocated for the call and is
-        // naturally aligned; the callers document why it is Normal, CPU-coherent memory. The
-        // step calls this only when WFxT is available. The park only delays the caller's next
-        // Acquire load; the graph's publication protocol still orders the GPU's stores.
+        // naturally aligned; the callers document why it is Normal, CPU-coherent memory. The step
+        // passes `Some(deadline)` only when WFxT is available and `None` only when EVTSTRM is
+        // available. The park only delays the caller's next Acquire load; the graph's publication
+        // protocol still orders the GPU's stores.
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         unsafe {
-            crate::execution::host_wait::wait_change_wfet_u64(word.as_ptr(), seen, deadline)
+            match deadline {
+                Some(dl) => {
+                    crate::execution::host_wait::wait_change_wfet_u64(word.as_ptr(), seen, dl)
+                }
+                None => crate::execution::host_wait::wait_change_wfe_u64(word.as_ptr(), seen),
+            }
         };
         #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
         let _ = (word, seen, deadline);
@@ -1163,7 +1222,10 @@ fn wait_published_u32(word: &AtomicU32, seen: u32, spins: &mut u32) {
         // SAFETY: as in `wait_published_u64`, for a live, naturally aligned AtomicU32.
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         unsafe {
-            crate::execution::host_wait::wait_change_wfet(word.as_ptr(), seen, deadline)
+            match deadline {
+                Some(dl) => crate::execution::host_wait::wait_change_wfet(word.as_ptr(), seen, dl),
+                None => crate::execution::host_wait::wait_change_wfe(word.as_ptr(), seen),
+            }
         };
         #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
         let _ = (word, seen, deadline);
@@ -2199,7 +2261,7 @@ fn run_multi_lane_worker<S: StagingSlot>(
             warm.clear();
         }
 
-        let ready_idx = held
+        let mut ready_idx = held
             .iter()
             .enumerate()
             .filter(|(_, job)| job.requests.is_ready(stop))
@@ -2209,13 +2271,10 @@ fn run_multi_lane_worker<S: StagingSlot>(
         // Coalesce sibling TP ranks of the same sequence into one
         // `DiskReader::gather` (`io_uring` submission), scatter to all ranks,
         // signal all ranks simultaneously, and commit misses post-signal.
-        if ready_idx.is_some() && disk_batch && !stop.load(Ordering::Acquire) {
-            let target_seq = held
-                .iter()
-                .filter(|job| job.requests.is_ready(stop))
-                .map(|job| job.sequence)
-                .min()
-                .unwrap();
+        if let Some(first_ready_idx) =
+            ready_idx.filter(|_| disk_batch && !stop.load(Ordering::Acquire))
+        {
+            let target_seq = held[first_ready_idx].sequence;
             if ENGRAM_DISK_COALESCE_US > 0 {
                 let ready_count = held
                     .iter()
@@ -2410,16 +2469,18 @@ fn run_multi_lane_worker<S: StagingSlot>(
                 continue;
             }
             // Fall back to single-job path (e.g. 1 ready lane or giant prefill
-            // exceeding reader.max_batch_rows()): restore jobs into `held`.
+            // exceeding reader.max_batch_rows()): restore jobs into `held` and
+            // refresh `ready_idx` for the reordered slice. Do not re-scan when
+            // the coalescing block was skipped so newly published flags enter
+            // coalescing on the next iteration instead of bypassing it.
             held.extend(batch_jobs.drain(..));
+            ready_idx = held
+                .iter()
+                .enumerate()
+                .filter(|(_, job)| job.requests.is_ready(stop))
+                .min_by_key(|(_, job)| (job.sequence, job.lane))
+                .map(|(idx, _)| idx);
         }
-
-        let ready_idx = held
-            .iter()
-            .enumerate()
-            .filter(|(_, job)| job.requests.is_ready(stop))
-            .min_by_key(|(_, job)| (job.sequence, job.lane))
-            .map(|(idx, _)| idx);
 
         let action = if let Some(idx) = ready_idx {
             Some(Ok(held.swap_remove(idx)))
@@ -2569,6 +2630,15 @@ pub(crate) struct Shared {
     max_tokens: usize,
     stats: Arc<Stats>,
     storage_scope: String,
+    /// Virtual address ranges `(start, nbytes)` of RAM-resident Engram mappings
+    /// owned by this `Shared`'s live worker threads. Every mapping remains valid
+    /// and read-only until `Shared::drop` joins those workers.
+    #[cfg(target_os = "linux")]
+    resident_ranges: Vec<(usize, usize)>,
+    #[cfg(target_os = "linux")]
+    has_shared_resident: bool,
+    #[cfg(target_os = "linux")]
+    has_disk_tables: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2713,6 +2783,12 @@ impl Shared {
             max_tokens: 4096,
             stats: Arc::new(Stats::default()),
             storage_scope: String::new(),
+            #[cfg(target_os = "linux")]
+            resident_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            has_shared_resident: false,
+            #[cfg(target_os = "linux")]
+            has_disk_tables: false,
         })
     }
 
@@ -3008,6 +3084,23 @@ impl Shared {
             return Err("invalid embedding delivery geometry".into());
         }
         let storage_scope = storage_scope_for_readers(&index.tables, &readers, prefetch);
+        #[cfg(target_os = "linux")]
+        let (resident_ranges, has_shared_resident, has_disk_tables) = {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut ranges = Vec::new();
+            let mut shared_memfd = false;
+            let mut disk_tables = false;
+            for reader in &readers {
+                disk_tables |= reader.is_disk_backed();
+                for (range, is_shared) in reader.resident_mappings() {
+                    shared_memfd |= is_shared;
+                    if seen.insert(range) {
+                        ranges.push(range);
+                    }
+                }
+            }
+            (ranges, shared_memfd, disk_tables)
+        };
         let stream = Stream::open(context, device)?;
         let mut layers = Vec::new();
         let mut next_pin_cpu = pin_cpu_base;
@@ -3147,16 +3240,39 @@ impl Shared {
             max_tokens,
             stats,
             storage_scope,
+            #[cfg(target_os = "linux")]
+            resident_ranges,
+            #[cfg(target_os = "linux")]
+            has_shared_resident,
+            #[cfg(target_os = "linux")]
+            has_disk_tables,
         }))
     }
 
-    #[cfg(feature = "server")]
     pub(crate) fn stats(&self) -> Arc<Stats> {
         self.stats.clone()
     }
 
     pub(crate) fn cache_bytes(&self) -> u64 {
         self.stats.cache_bytes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+    pub(crate) fn resident_ranges(&self) -> &[(usize, usize)] {
+        &self.resident_ranges
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+    pub(crate) fn has_shared_resident(&self) -> bool {
+        self.has_shared_resident
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+    pub(crate) fn has_disk_tables(&self) -> bool {
+        self.has_disk_tables
     }
 
     pub(crate) fn worker_count(&self) -> usize {
@@ -3431,21 +3547,7 @@ impl Transfers {
                 .as_ref()
                 .map(|(name, max_rows)| {
                     let (address, nbytes) = resolve_mailbox(name)?;
-                    let required = max_rows
-                        .checked_add(2)
-                        .and_then(|slots| slots.checked_mul(std::mem::size_of::<i64>()))
-                        .ok_or("n-gram prefetch mailbox exceeds host range")?;
-                    if nbytes < required {
-                        return Err(
-                            "n-gram prefetch mailbox is smaller than declared capacity".into(),
-                        );
-                    }
-                    Ok::<_, Error>(AdvisoryMailbox {
-                        address,
-                        count: address + nbytes - 16,
-                        flag: address + nbytes - 8,
-                        max_rows: *max_rows,
-                    })
+                    AdvisoryMailbox::new(address, nbytes, *max_rows)
                 })
                 .transpose()?;
             let weights_buf = manifest.buffer(&table.weights)?;
@@ -3647,6 +3749,19 @@ impl Transfers {
     }
 }
 
+/// Replicated ranks share a reader. Partitioned ranks contribute independent counters.
+pub(crate) fn local_stats<'a>(
+    ranks: impl IntoIterator<Item = &'a ExecutionManifest>,
+) -> Vec<Arc<Stats>> {
+    let mut stores = Vec::new();
+    for binding in ranks.into_iter().filter_map(|rank| rank.engram.as_ref()) {
+        if !stores.iter().any(|s| Arc::ptr_eq(s, &binding.shared.stats)) {
+            stores.push(binding.shared.stats());
+        }
+    }
+    stores
+}
+
 pub(crate) fn consumes(kind: GraphKind) -> bool {
     matches!(
         kind,
@@ -3803,14 +3918,17 @@ mod tests {
     #[test]
     fn published_word_waits_park_and_observe_stores_cancellation_and_retirement() {
         // Where the readers park, the step that ran on the unchanged word must have taken a
-        // hardware-wait park (`WFET` on Linux aarch64, `MWAITX`/`UMWAIT` on Linux x86_64).
-        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-        let parks_expected = published_park_ticks() != 0;
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        let parks_expected = crate::execution::host_wait::has_hw_wait();
-        #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
-        let parks_expected = false;
+        // hardware-wait park (`WFET` or `WFE` on Linux aarch64, `MWAITX`/`UMWAIT` on Linux x86_64).
         let check_parks = |probe: &PublishedProbe| {
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            let parks_expected = published_park_ticks() != 0 || published_wfe_available();
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            let parks_expected = crate::execution::host_wait::has_hw_wait();
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )))]
+            let parks_expected = false;
             assert!(
                 !parks_expected || probe.parks.load(Ordering::Relaxed) > 0,
                 "expected hardware-wait park"
@@ -3879,6 +3997,21 @@ mod tests {
         );
         assert!(freed.is_err());
         check_parks(&probe);
+    }
+
+    #[test]
+    fn advisory_mailbox_reads_the_physical_tail_before_clamping() {
+        // Slots 2 and 3 would publish one row for sequence 8 if the host cap set the tail.
+        let storage = [11i64, 22, 1, 8, 55, 66, 6, 9];
+        let address = storage.as_ptr() as usize;
+        let nbytes = std::mem::size_of_val(&storage);
+        let mailbox = AdvisoryMailbox::new(address, nbytes, 2).unwrap();
+        let mut out = Vec::new();
+        mailbox.snapshot(8, &mut out);
+        assert!(out.is_empty());
+        mailbox.snapshot(9, &mut out);
+        assert_eq!(out, [11, 22]);
+        assert!(AdvisoryMailbox::new(address, nbytes, 7).is_err());
     }
 
     #[test]

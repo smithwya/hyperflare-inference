@@ -434,39 +434,89 @@ pub enum ContractMode {
     Text,
     DiffusionOnly,
     Omni,
+    Encode,
 }
 
-/// Classify a protobuf `ModelContract` from its declared graph operations in one scan.
-pub fn contract_mode(model: &crate::runtime_core::wire::ModelContract) -> ContractMode {
+/// Validate graph-operation modality and output-kind compatibility on a protobuf `ModelContract`.
+///
+/// Rejects contracts that mix `GraphOperation::Encode` with any non-encode graph operation,
+/// non-encode graphs declaring `EMBEDDING_F32` / `SCORE_F32` outputs, and `ENCODE` graphs
+/// declaring non-encode outputs.
+pub fn validate_contract_mode(
+    model: &crate::runtime_core::wire::ModelContract,
+) -> Result<ContractMode> {
+    use crate::runtime_core::wire::{GraphOperation, OutputKind};
+
     let mut has_diffusion = false;
     let mut has_text = false;
+    let mut has_encode = false;
+    let mut has_non_encode = false;
     for graph in &model.graphs {
-        match crate::runtime_core::wire::GraphOperation::try_from(graph.kind) {
-            Ok(
-                crate::runtime_core::wire::GraphOperation::DiffusionEncode
-                | crate::runtime_core::wire::GraphOperation::DiffusionDenoise
-                | crate::runtime_core::wire::GraphOperation::DiffusionDecode,
+        let op = GraphOperation::try_from(graph.kind).ok();
+        let is_encode_graph = op == Some(GraphOperation::Encode);
+        if is_encode_graph {
+            has_encode = true;
+        } else {
+            has_non_encode = true;
+        }
+        match op {
+            Some(
+                GraphOperation::DiffusionEncode
+                | GraphOperation::DiffusionDenoise
+                | GraphOperation::DiffusionDecode,
             ) => has_diffusion = true,
-            Ok(
-                crate::runtime_core::wire::GraphOperation::Prefill
-                | crate::runtime_core::wire::GraphOperation::TerminalPrefill
-                | crate::runtime_core::wire::GraphOperation::ScoredPrefill
-                | crate::runtime_core::wire::GraphOperation::Resume
-                | crate::runtime_core::wire::GraphOperation::Decode
-                | crate::runtime_core::wire::GraphOperation::Speculative
-                | crate::runtime_core::wire::GraphOperation::Mixed,
+            Some(
+                GraphOperation::Prefill
+                | GraphOperation::TerminalPrefill
+                | GraphOperation::ScoredPrefill
+                | GraphOperation::Resume
+                | GraphOperation::Decode
+                | GraphOperation::Speculative
+                | GraphOperation::Mixed,
             ) => has_text = true,
             _ => {}
         }
+        for output in &graph.outputs {
+            let is_encode_output = matches!(
+                OutputKind::try_from(output.kind),
+                Ok(OutputKind::EmbeddingF32 | OutputKind::ScoreF32)
+            );
+            if is_encode_output && !is_encode_graph {
+                return Err(invalid(
+                    "EMBEDDING_F32 and SCORE_F32 outputs are only valid on GraphOperation::ENCODE graphs",
+                ));
+            }
+            if !is_encode_output && is_encode_graph {
+                return Err(invalid(
+                    "GraphOperation::ENCODE graphs only support EMBEDDING_F32 and SCORE_F32 outputs",
+                ));
+            }
+        }
     }
-    match (has_text, has_diffusion) {
-        (false, true) => ContractMode::DiffusionOnly,
-        (true, true) => ContractMode::Omni,
+    if has_encode && has_non_encode {
+        return Err(invalid(
+            "stateless encode graphs cannot be mixed with other graph operations",
+        ));
+    }
+    Ok(match (has_text, has_diffusion, has_encode) {
+        (false, true, false) => ContractMode::DiffusionOnly,
+        (true, true, false) => ContractMode::Omni,
+        (false, false, true) => ContractMode::Encode,
         _ => ContractMode::Text,
-    }
+    })
+}
+
+/// Classify a protobuf `ModelContract` from its declared graph operations in one scan.
+///
+/// Mixed or invalid operation sets fall back to `ContractMode::Text`; callers on load,
+/// describe, or export boundaries must validate first with [`validate_contract_mode`].
+pub fn contract_mode(model: &crate::runtime_core::wire::ModelContract) -> ContractMode {
+    validate_contract_mode(model).unwrap_or(ContractMode::Text)
 }
 
 /// Classify a deployment body's serving modality from its embedded `ModelContract`.
+///
+/// Inherits [`contract_mode`]'s `ContractMode::Text` fallback for unvalidated invalid contracts.
 pub fn deployment_contract_mode(body: &wire::DeploymentBody) -> ContractMode {
     body.contract
         .as_ref()
@@ -474,9 +524,97 @@ pub fn deployment_contract_mode(body: &wire::DeploymentBody) -> ContractMode {
         .map_or(ContractMode::Text, contract_mode)
 }
 
-/// Whether a protobuf `ModelContract` declares diffusion graphs with no text-forward graphs.
+/// Whether a validated protobuf `ModelContract` declares diffusion graphs with no text-forward graphs.
 pub fn is_diffusion_only_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
     contract_mode(model) == ContractMode::DiffusionOnly
+}
+
+/// Whether a validated protobuf `ModelContract` declares stateless encode graphs exclusively.
+pub fn is_encode_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    contract_mode(model) == ContractMode::Encode
+}
+
+/// Whether a validated protobuf `ModelContract` uses zero paged KV storage (`DiffusionOnly` or `Encode`).
+pub fn is_zero_kv_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    matches!(
+        contract_mode(model),
+        ContractMode::DiffusionOnly | ContractMode::Encode
+    )
+}
+
+/// Whether a protobuf `ModelContract` emits text tokens (matching `PreparedContract::has_text_output`).
+fn model_has_text_output(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    let has_text_forward = model.graphs.iter().any(|graph| {
+        matches!(
+            crate::runtime_core::wire::GraphOperation::try_from(graph.kind),
+            Ok(crate::runtime_core::wire::GraphOperation::Prefill
+                | crate::runtime_core::wire::GraphOperation::TerminalPrefill
+                | crate::runtime_core::wire::GraphOperation::ScoredPrefill
+                | crate::runtime_core::wire::GraphOperation::Resume
+                | crate::runtime_core::wire::GraphOperation::Decode
+                | crate::runtime_core::wire::GraphOperation::Speculative
+                | crate::runtime_core::wire::GraphOperation::Mixed)
+        )
+    });
+    if !has_text_forward {
+        return false;
+    }
+    let any_explicit = model.graphs.iter().any(|graph| !graph.outputs.is_empty());
+    if !any_explicit {
+        return model.vocabulary > 0;
+    }
+    model.graphs.iter().any(|graph| {
+        graph.outputs.iter().any(|output| {
+            output.kind == crate::runtime_core::wire::OutputKind::TextTokens as i32
+        })
+    })
+}
+
+/// Whether a protobuf `ModelContract` emits `AUDIO_PCM_F32` outputs.
+fn model_has_audio_output(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    model.graphs.iter().any(|graph| {
+        graph.outputs.iter().any(|output| {
+            output.kind == crate::runtime_core::wire::OutputKind::AudioPcmF32 as i32
+        })
+    })
+}
+
+/// Whether a protobuf `ModelContract` declares a dedicated non-chat audio transcription/translation
+/// core (`frontend.transcription` present with enabled `audio_input`, text outputs, empty
+/// `assistant_marker`, non-diffusion, no audio speech outputs, and no chat-only tools/reasoning/
+/// reasoning_effort/encode/prefix_boundary), allowing `PromptRawText` with tokenizer-only assets.
+///
+/// Must stay aligned with `crate::model::contract::PreparedContract::is_dedicated_transcription`.
+pub fn is_dedicated_transcription_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    if contract_mode(model) != ContractMode::Text
+        || !model_has_text_output(model)
+        || model_has_audio_output(model)
+    {
+        return false;
+    }
+    let audio_enabled = model
+        .audio_input
+        .as_ref()
+        .is_some_and(|a| a.sample_rate > 0 && a.channels > 0 && a.max_samples > 0);
+    if !audio_enabled {
+        return false;
+    }
+    let Some(frontend) = model.frontend.as_ref() else {
+        return false;
+    };
+    let Some(tf) = frontend.transcription.as_ref() else {
+        return false;
+    };
+    let has_template = !tf.prompt_template.trim().is_empty()
+        || !tf.translation_prompt_template.trim().is_empty();
+    has_template
+        && frontend.speech.is_none()
+        && frontend.assistant_marker.is_empty()
+        && frontend.tools.is_none()
+        && frontend.reasoning.is_none()
+        && frontend.reasoning_effort.is_none()
+        && frontend.encode.is_none()
+        && frontend.prefix_boundary.is_none()
 }
 
 /// Validate one deployment body against its owning core body and extend the catalog with its payloads.
@@ -499,7 +637,14 @@ pub fn validate_deployment(
     if body.contract.is_none() {
         return Err(invalid("deployment has no serving contract"));
     }
-    if deployment_contract_mode(body) != ContractMode::DiffusionOnly
+    let mode = body
+        .contract
+        .as_ref()
+        .and_then(|contract| contract.model_contract.as_ref())
+        .map(validate_contract_mode)
+        .transpose()?
+        .unwrap_or(ContractMode::Text);
+    if !matches!(mode, ContractMode::DiffusionOnly | ContractMode::Encode)
         && core.sampling_defaults.is_none()
     {
         return Err(invalid("core has no sampling defaults"));
@@ -1868,6 +2013,112 @@ mod tests {
         assert!(catalog.check_slice(&slice(1, 1, 4096)).is_err());
         assert!(catalog.check_slice(&slice(1, 0, 0)).is_err());
         assert_eq!(catalog.check_slice(&slice(1, 4096 - 16, 16)).unwrap(), 4096);
+    }
+
+    #[test]
+    fn dedicated_transcription_contract_classification() {
+        let base_model = || runtime::ModelContract {
+            vocabulary: 32_000,
+            graphs: vec![runtime::GraphContract {
+                kind: runtime::GraphOperation::Prefill as i32,
+                ..Default::default()
+            }],
+            audio_input: Some(runtime::AudioInputCapacity {
+                feature_slots: 2,
+                sample_rate: 16_000,
+                channels: 1,
+                max_samples: 480_000,
+                supports_ref_text: false,
+            }),
+            frontend: Some(runtime::FrontendContract {
+                transcription: Some(runtime::TranscriptionFrontend {
+                    prompt_template: "transcribe:{{ audio_samples }}".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert!(is_dedicated_transcription_contract(&base_model()));
+
+        let mut default_feature_slots = base_model();
+        default_feature_slots.audio_input.as_mut().unwrap().feature_slots = 0;
+        assert!(is_dedicated_transcription_contract(&default_feature_slots));
+
+        let mut no_audio_input = base_model();
+        no_audio_input.audio_input = None;
+        assert!(!is_dedicated_transcription_contract(&no_audio_input));
+
+        let mut zero_vocab = base_model();
+        zero_vocab.vocabulary = 0;
+        assert!(!is_dedicated_transcription_contract(&zero_vocab));
+
+        let mut no_text_graphs = base_model();
+        no_text_graphs.graphs.clear();
+        assert!(!is_dedicated_transcription_contract(&no_text_graphs));
+
+        let mut audio_output = base_model();
+        audio_output.graphs[0].outputs.push(runtime::OutputBinding {
+            buffer: "pcm".into(),
+            kind: runtime::OutputKind::AudioPcmF32 as i32,
+            rate_hz: 24_000,
+            default_variant: true,
+        });
+        assert!(!is_dedicated_transcription_contract(&audio_output));
+
+        let mut with_reasoning_effort = base_model();
+        with_reasoning_effort.frontend.as_mut().unwrap().reasoning_effort =
+            Some(runtime::EnumValues::default());
+        assert!(!is_dedicated_transcription_contract(&with_reasoning_effort));
+
+        let mut translation_only = base_model();
+        let tf = translation_only
+            .frontend
+            .as_mut()
+            .unwrap()
+            .transcription
+            .as_mut()
+            .unwrap();
+        tf.prompt_template.clear();
+        tf.translation_prompt_template = "translate:{{ audio_samples }}".into();
+        assert!(is_dedicated_transcription_contract(&translation_only));
+
+        let mut empty_templates = base_model();
+        empty_templates
+            .frontend
+            .as_mut()
+            .unwrap()
+            .transcription
+            .as_mut()
+            .unwrap()
+            .prompt_template = "   ".into();
+        assert!(!is_dedicated_transcription_contract(&empty_templates));
+
+        let mut hybrid_chat = base_model();
+        hybrid_chat.frontend.as_mut().unwrap().assistant_marker = "<|im_start|>assistant\n".into();
+        assert!(!is_dedicated_transcription_contract(&hybrid_chat));
+
+        let mut with_tools = base_model();
+        with_tools.frontend.as_mut().unwrap().tools = Some(runtime::ToolParser::default());
+        assert!(!is_dedicated_transcription_contract(&with_tools));
+
+        let mut with_reasoning = base_model();
+        with_reasoning.frontend.as_mut().unwrap().reasoning =
+            Some(runtime::ReasoningParser::default());
+        assert!(!is_dedicated_transcription_contract(&with_reasoning));
+
+        let mut with_prefix_boundary = base_model();
+        with_prefix_boundary.frontend.as_mut().unwrap().prefix_boundary =
+            Some(runtime::PrefixBoundary::default());
+        assert!(!is_dedicated_transcription_contract(&with_prefix_boundary));
+
+        let mut diffusion_only = base_model();
+        diffusion_only.graphs.push(runtime::GraphContract {
+            kind: runtime::GraphOperation::DiffusionDenoise as i32,
+            ..Default::default()
+        });
+        assert!(!is_dedicated_transcription_contract(&diffusion_only));
     }
 
     #[test]

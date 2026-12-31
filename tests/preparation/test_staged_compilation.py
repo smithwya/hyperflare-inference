@@ -197,6 +197,55 @@ def test_rebase_view_and_carry_cpu_and_fake():
         assert fr.device == fbig.device
 
 
+@pytest.mark.parametrize("fake", [False, True])
+def test_rebase_preserves_lazy_views_and_shared_storage(fake):
+    with FakeTensorMode() if fake else nullcontext():
+        base = torch.tensor([[0j, 0j], [1 + 2j, 3 - 4j]])[1]
+        views = (base, base.conj(), base.imag, base.conj().imag, torch._neg_view(base.conj()))
+        carry = _rebase_carry(views)
+        storage = carry[0].untyped_storage()._cdata
+        assert carry[1].untyped_storage()._cdata == carry[4].untyped_storage()._cdata == storage
+        assert carry[2].untyped_storage()._cdata == carry[3].untyped_storage()._cdata
+        for view, carried in zip(views, carry, strict=True):
+            for rebased in (rebase_view(view), carried):
+                assert isinstance(rebased, FakeTensor) == fake
+                assert rebased.storage_offset() == 0
+                assert rebased.stride() == view.stride()
+                assert (rebased.is_conj(), rebased.is_neg()) == (view.is_conj(), view.is_neg())
+                if not fake:
+                    assert rebased.data_ptr() == view.data_ptr()
+                    torch.testing.assert_close(rebased, view, rtol=0, atol=0)
+
+
+def test_stage_specs_preserve_lazy_views_in_worker_and_local_examples():
+    from ignition.preparation.forward_metadata import dumps, loads
+
+    specs = (StageTensorSpec((2,), torch.complex64, "cpu", is_conj=True),
+             StageTensorSpec((2,), torch.float32, "cpu", stride=(2,), is_neg=True),
+             StageTensorSpec((2,), torch.complex64, "cpu", is_conj=True, is_neg=True))
+    mode = FakeTensorMode()
+    payload = loads(dumps(aot._StageCompilePayload(None, specs)))
+    for spec, direct, worker in zip(specs, loads(dumps(specs)), payload.example_args, strict=True):
+        for tensor in (spec.to_fake(mode), direct, worker):
+            assert isinstance(tensor, FakeTensor)
+            assert (tensor.is_conj(), tensor.is_neg()) == (spec.is_conj, spec.is_neg)
+            assert tensor.stride() == (spec.stride or (1,))
+
+
+def test_stage_metadata_without_view_flags_loads_plain():
+    import pickle
+    from ignition.preparation.forward_metadata import _restore_stage_payload, loads
+
+    class LegacyPayload:
+        def __reduce__(self):
+            spec = ("__flare_stage_spec__", (2,), None, torch.complex64, torch.device("cpu"), False)
+            return _restore_stage_payload, (None, (spec,))
+
+    (tensor,) = loads(pickle.dumps(LegacyPayload())).example_args
+    assert isinstance(tensor, FakeTensor)
+    assert not tensor.is_conj() and not tensor.is_neg()
+
+
 def test_namespace_exclude_shares_cache_root(tmp_path):
     cache_a = ForwardCache.__new__(ForwardCache)
     cache_a._namespace = {"model": "qwen38", "tiered_moe_offload": "off", "tp": 1}
@@ -941,4 +990,874 @@ def test_composite_single_segment_bytes_and_deferred_propagation(tmp_path, monke
     assert materialized.single_segment_allocation_bytes == 40 * mib
 
 
+def test_composite_single_segment_bytes_tightens_hoisted_isolated_outputs():
+    from ignition.preparation.aot import (
+        BoundForward,
+        StorageBackend,
+        _composite_carry_bytes,
+        _composite_single_segment_bytes,
+    )
+    from ignition.preparation.capture import _staged_pool_prime_sizes
 
+    mib = 1 << 20
+    kib = 1 << 10
+
+    class _MockBound:
+        def __init__(self, allocs, carry_prefix=None):
+            self.capture_allocation_sizes = allocs
+            self.capture_carry_prefix_bytes = carry_prefix
+
+    # Multi-stage pipeline: stem (560 MiB work + 52 MiB carry), body (560 MiB work, writes=()), tail (120 MiB).
+    s_stem = CompiledStage("stem", object(), None, writes=(("rs_carry", 4),))
+    s_body = CompiledStage("body", object(), None, writes=())
+    s_tail = CompiledStage("tail", object(), None, writes=None)
+    stages = (s_stem, s_body, s_body, s_tail)
+
+    legacy_templates = {
+        s_stem.template_key: _MockBound((560 * mib, 52 * mib)),
+        s_body.template_key: _MockBound((560 * mib,)),
+        s_tail.template_key: _MockBound((120 * mib,)),
+    }
+    hoisted_templates = {
+        s_stem.template_key: _MockBound((560 * mib, 52 * mib), carry_prefix=52 * mib),
+        s_body.template_key: _MockBound((560 * mib,)),
+        s_tail.template_key: _MockBound((120 * mib,)),
+    }
+    # Legacy (carry_prefix=None) stays conservative; hoisted advances prefix by 52 MiB only.
+    assert _composite_single_segment_bytes(stages, legacy_templates) == 1172 * mib
+    assert _composite_single_segment_bytes(stages, hoisted_templates) == 612 * mib
+
+    # Verify _staged_pool_prime_sizes elides the separate 54 MiB carry segment when trim_cublas=True.
+    large_carry = _composite_carry_bytes(stages, hoisted_templates, large_only=True)
+    assert large_carry == 54 * mib
+    mono = SimpleNamespace(capture_allocation_sizes=(908 * mib,))
+    staged_legacy = SimpleNamespace(
+        capture_allocation_sizes=(560 * mib, 52 * mib),
+        carry_allocation_bytes=large_carry,
+        large_carry_allocation_bytes=large_carry,
+        single_segment_allocation_bytes=_composite_single_segment_bytes(stages, legacy_templates),
+    )
+    staged_hoisted = SimpleNamespace(
+        capture_allocation_sizes=(560 * mib, 52 * mib),
+        carry_allocation_bytes=large_carry,
+        large_carry_allocation_bytes=large_carry,
+        single_segment_allocation_bytes=_composite_single_segment_bytes(stages, hoisted_templates),
+    )
+    assert _staged_pool_prime_sizes({"mono": mono, "staged": staged_legacy}, trim_cublas=True) == (908 * mib, 54 * mib)
+    assert _staged_pool_prime_sizes({"mono": mono, "staged": staged_hoisted}, trim_cublas=True) == (908 * mib,)
+
+    # Body larger than stem work (350 MiB stem work + 150 MiB carry, 400 MiB body) inside 803 MiB prime_work:
+    # conservative=900 MiB > 803 MiB; hoisted=550 MiB <= 803 MiB.
+    t_tp4_legacy = {
+        s_stem.template_key: _MockBound((350 * mib, 150 * mib)),
+        s_body.template_key: _MockBound((400 * mib,)),
+        s_tail.template_key: _MockBound((40 * mib,)),
+    }
+    t_tp4_hoisted = {
+        s_stem.template_key: _MockBound((350 * mib, 150 * mib), carry_prefix=150 * mib),
+        s_body.template_key: _MockBound((400 * mib,)),
+        s_tail.template_key: _MockBound((40 * mib,)),
+    }
+    assert _composite_single_segment_bytes((s_stem, s_body, s_tail), t_tp4_legacy) == 900 * mib
+    assert _composite_single_segment_bytes((s_stem, s_body, s_tail), t_tp4_hoisted) == 550 * mib
+
+    # Multi-producer pipeline with hoisted outputs accumulates carry prefixes only (142 MiB vs 332 MiB).
+    s_p0 = CompiledStage("p0", object(), None, writes="c0")
+    s_p1 = CompiledStage("p1", object(), None, writes="c1")
+    s_p2 = CompiledStage("p2", object(), None, writes=None)
+    assert _composite_single_segment_bytes(
+        (s_p0, s_p1, s_p2),
+        {
+            s_p0.template_key: _MockBound((80 * mib, 2 * mib), carry_prefix=2 * mib),
+            s_p1.template_key: _MockBound((110 * mib, 20 * mib), carry_prefix=20 * mib),
+            s_p2.template_key: _MockBound((120 * mib,)),
+        },
+    ) == 142 * mib
+
+    # Small-pool-only carry (carry_prefix=0) does not pin a large transient work pool into prefix.
+    s_begin = CompiledStage("begin", object(), None, writes=(("meta", 2),))
+    assert _composite_single_segment_bytes(
+        (s_begin, s_body),
+        {
+            s_begin.template_key: _MockBound((300 * mib, 512 * kib), carry_prefix=0),
+            s_body.template_key: _MockBound((400 * mib,)),
+        },
+    ) == 400 * mib
+
+    # Monolithic encoder + small suffix still reflects its own live peak (794 + 4 = 798 MiB > 794 MiB).
+    s_mono = CompiledStage("mono", object(), None, writes=(("suffix", 2),))
+    assert _composite_single_segment_bytes(
+        (s_mono, s_tail),
+        {
+            s_mono.template_key: _MockBound((794 * mib, 2 * mib, 2 * mib), carry_prefix=4 * mib),
+            s_tail.template_key: _MockBound((40 * mib,)),
+        },
+    ) == 798 * mib
+
+    # BoundForward.capture_carry_prefix_bytes reads graph metadata and survives retire_after_capture().
+    backend = StorageBackend.__new__(StorageBackend)
+    backend.artifact = SimpleNamespace(
+        _flare_graph=SimpleNamespace(
+            _flare_pool_sizes=(("cuda", 560 * mib), ("cuda", 52 * mib)),
+            _flare_carry_prefix_bytes=52 * mib,
+            current_callable=None,
+        ),
+    )
+    bound = BoundForward.__new__(BoundForward)
+    bound.artifact = SimpleNamespace(_artifacts=SimpleNamespace(compiled_fn=backend))
+    assert bound.capture_carry_prefix_bytes == 52 * mib
+    backend.retire_after_capture()
+    assert bound.capture_carry_prefix_bytes == 52 * mib
+
+
+
+
+
+_RECORDED_SELECTOR_HANDLES: list[list[int]] = []
+
+
+@torch.library.custom_op("flare_test::record_selector_handles", mutates_args=("out",))
+def _record_selector_handles(out: torch.Tensor, handles: list[int]) -> None:
+    _RECORDED_SELECTOR_HANDLES.append(list(handles))
+    out.fill_(float(sum(handles)))
+
+
+@_record_selector_handles.register_fake
+def _record_selector_handles_fake(out: torch.Tensor, handles: list[int]) -> None:
+    pass
+
+
+class _SelectorHandlesHolder:
+    def __init__(self, handles: list[int]):
+        self.selector_handles = list(handles)
+
+
+class _SelectorHandlesForward:
+    def __init__(self, handles: list[int]):
+        self.holder = _SelectorHandlesHolder(handles)
+        self.out = torch.zeros(4, dtype=torch.float32)
+
+    def __call__(self):
+        _record_selector_handles(self.out, self.holder.selector_handles)
+        return self.out
+
+
+def test_aot_forward_treats_indexed_handles_list_as_unbacked_sources():
+    """Indexed *_handles[i] lists (such as selector_handles[0]) must not bake per-process handle IDs into guards."""
+    _RECORDED_SELECTOR_HANDLES.clear()
+    compiled = aot.aot_forward(_SelectorHandlesForward([101, 202]), options={"compile_threads": 1})
+    second = _SelectorHandlesForward([303, 404])
+    result = compiled(second)
+    assert _RECORDED_SELECTOR_HANDLES == [[303, 404]]
+    assert torch.equal(result, torch.full((4,), 707.0))
+
+
+def test_staged_gc_coalescing_on_load_and_retire(tmp_path, monkeypatch):
+    """Multi-template composite materialization and retirement coalesce young-gen GC to one call each."""
+    from types import MappingProxyType
+    from ignition.preparation.aot import BoundForward, _GuardedForwardCall, _CapturedForwardResources
+
+    gc_calls = []
+    monkeypatch.setattr(aot, "release_unused", lambda *, generation=2: gc_calls.append(generation))
+
+    cache = ForwardCache.__new__(ForwardCache)
+    cache.root = tmp_path
+    cache.device = "cpu"
+    cache.options = MappingProxyType({"memory_pool": "combined"})
+
+    stages = tuple(CompiledStage(f"s{i}", object(), None) for i in range(4))
+    owner = SimpleNamespace(compiled_stages=lambda: stages)
+    template_paths = tuple((s.template_key, tmp_path / f"{s.key}.bin") for s in stages)
+
+    def fake_load_stage(self, group_stages, path, *, required=False, before_run=None, deferred_specs=False):
+        if not aot._DEFER_STAGE_RELEASE.get():
+            aot.release_unused(generation=0)
+        backend = SimpleNamespace(name=group_stages[0].key, retire_after_capture=lambda: None)
+        guarded = _GuardedForwardCall(function=lambda o: None, guards=SimpleNamespace(check=lambda a: True), backend=backend)
+        return BoundForward(artifact=guarded, owner=group_stages[0].forward, cache_hit=True)
+
+    monkeypatch.setattr(ForwardCache, "_load_stage", fake_load_stage)
+    monkeypatch.setattr(aot, "_guard_code_cache", lambda p: nullcontext())
+
+    # Standalone _load_stage still collects once.
+    gc_calls.clear()
+    cache._load_stage([stages[0]], template_paths[0][1], required=True)
+    assert gc_calls == [0]
+
+    # Composite materialization over 4 templates collects once instead of 4 times.
+    gc_calls.clear()
+    deferred = DeferredCompositeForward(
+        cache=cache,
+        owner=owner,
+        template_paths=template_paths,
+        cache_hit=True,
+        capture_allocation_sizes=(1024,),
+    )
+    materialized = deferred.materialize_for_capture()
+    assert gc_calls == [0]
+    assert len(materialized.templates) == 4
+
+    # Composite retirement over 4 templates collects once instead of 4 times and is idempotent.
+    gc_calls.clear()
+    materialized.retire_after_capture()
+    assert gc_calls == [1]
+    assert materialized.stages == ()
+    assert all(isinstance(b.artifact, _CapturedForwardResources) for b in materialized.templates.values())
+
+    materialized.retire_after_capture()
+    assert gc_calls == [1]
+
+
+def test_streamed_warm_reuses_stage_templates_and_handles_lru_and_retry(tmp_path, monkeypatch):
+    """Streamed single-rank warmup reuses live templates across sibling forwards, obeys LRU cap, and retries cleanly."""
+    from types import MappingProxyType
+    from ignition.preparation import inductor_tuning
+    from ignition.preparation.execution import GraphSignature
+
+    class StageFn:
+        def __init__(self, name):
+            self.name = name
+
+    def make_staged_owner(stage_keys):
+        stages = tuple(CompiledStage(k, StageFn(k), None, writes=None) for k in stage_keys)
+        return SimpleNamespace(compiled_stages=lambda stages=stages: stages)
+
+    def run_scenario(*, cache_limit, fail_once_on=None, fail_hard_fwd=None):
+        loads = []
+        registers = []
+        releases = []
+        freezes = []
+        gc_calls = []
+        recompiled = []
+        created_bounds = []
+        fail_remaining = [fail_once_on]
+        current_fwd = [None]
+
+        class FakeBound:
+            def __init__(self, key):
+                self.key = key
+                self.cache_hit = True
+                self.execution_identity = f"id-{key}"
+                self.capture_allocation_sizes = (1024,)
+                self.backend = SimpleNamespace(_tuning_frozen=False, _serialized_artifact=b"blob")
+                self.artifact = SimpleNamespace(key=key)
+
+            def run_for(self, owner, args=None):
+                if fail_remaining[0] == (current_fwd[0], self.key):
+                    fail_remaining[0] = None
+                    raise BindingMismatch(f"mismatch on {self.key}")
+                return torch.ones((4,))
+
+            def prepare_capture(self):
+                return 0
+
+        class FakeSelections:
+            def __init__(self, device, **kw):
+                self.registered = {}
+
+            def register(self, bound):
+                assert id(bound) not in self.registered, f"duplicate register for {bound.key}"
+                self.registered[id(bound)] = bound.key
+                registers.append(bound.key)
+
+            def warm_composite(self, bounds, composite, warmup, *, before_run=None):
+                for b in bounds:
+                    assert id(b) in self.registered, f"{b.key} not registered before warm_composite"
+                fwd_name = next(n for n, fn in functions.items() if fn is composite.owner)
+                current_fwd[0] = fwd_name
+                if fail_hard_fwd is not None and fwd_name == fail_hard_fwd:
+                    raise RuntimeError("synthetic warm failure")
+                composite()
+                return frozenset(id(b) for b in bounds if not b.backend._tuning_frozen)
+
+            def freeze(self, bound, *, update_serialized=True):
+                freezes.append((bound.key, update_serialized))
+                if update_serialized:
+                    assert bound.backend._serialized_artifact is not None, f"missing serialized blob for {bound.key}"
+                bound.backend._tuning_frozen = True
+
+            def release(self, bound):
+                assert id(bound) in self.registered, f"release of unregistered {bound.key}"
+                self.registered.pop(id(bound))
+                releases.append(bound.key)
+
+        s_a = make_staged_owner(("shared0", "shared1", "only_a"))
+        s_b = make_staged_owner(("shared0", "shared1", "only_b"))
+        s_c = make_staged_owner(("shared0", "only_c"))
+        functions = {"fwd_a": s_a, "fwd_b": s_b, "fwd_c": s_c}
+        signatures = {name: GraphSignature("prefill", 1, 8) for name in functions}
+
+        cache = ForwardCache.__new__(ForwardCache)
+        cache.root = tmp_path
+        cache.device = "cpu"
+        cache.headroom_bytes = 0
+        cache.options = MappingProxyType({"memory_pool": "combined"})
+        cache.compile_workers = 1
+        cache.lock_gpu_clocks = False
+
+        def fake_restore_stage(self, entries, path, *, deferred=False, before_run=None):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"bin")
+            return SimpleNamespace(capture_allocation_sizes=(1024,)), path
+
+        def fake_load_stage(self, group_stages, path, *, required=False, before_run=None, deferred_specs=False):
+            key = group_stages[0].key
+            loads.append(key)
+            if not aot._DEFER_STAGE_RELEASE.get():
+                aot.release_unused(generation=0)
+            bound = FakeBound(key)
+            created_bounds.append(bound)
+            return bound
+
+        def fake_aot_forward(forward, *, options=None, example_args=None):
+            recompiled.append(forward.name)
+            return SimpleNamespace(name=forward.name)
+
+        selections_holder = []
+        orig_cls = FakeSelections
+
+        def make_sel(device, **kw):
+            sel = orig_cls(device, **kw)
+            selections_holder.append(sel)
+            return sel
+
+        monkeypatch.setattr(aot, "_STREAMED_STAGE_CACHE_LIMIT", cache_limit)
+        monkeypatch.setattr(aot, "allocation_order", lambda funcs, sizes, coord=None: ("fwd_a", "fwd_b", "fwd_c"))
+        monkeypatch.setattr(aot, "_guard_code_cache", lambda p: nullcontext())
+        monkeypatch.setattr(aot, "aot_forward", fake_aot_forward)
+        monkeypatch.setattr(aot, "_save_compiled_function", lambda artifact, path: path.write_bytes(b"saved"))
+        monkeypatch.setattr(aot, "release_unused", lambda *, generation=2: gc_calls.append(generation))
+        monkeypatch.setattr(inductor_tuning, "InductorSelections", make_sel)
+        monkeypatch.setattr(ForwardCache, "_restore_stage", fake_restore_stage)
+        monkeypatch.setattr(ForwardCache, "_load_stage", fake_load_stage)
+
+        try:
+            result = cache._prepare_many(
+                functions,
+                signatures,
+                progress=None,
+                coordinator=None,
+                materialize=lambda: None,
+                warmup=nullcontext,
+                before_run=None,
+                stream=True,
+            )
+        except RuntimeError:
+            assert selections_holder[0].registered == {}
+            raise
+        return result, loads, registers, releases, freezes, gc_calls, recompiled, created_bounds, selections_holder[0]
+
+    # Case 1: Full reuse across 3 sibling forwards (5 unique templates loaded once instead of 8).
+    res, loads, registers, releases, freezes, gc_calls, _, created, sel = run_scenario(cache_limit=32)
+    assert set(res) == {"fwd_a", "fwd_b", "fwd_c"}
+    assert all(isinstance(v, DeferredCompositeForward) for v in res.values())
+    assert loads == ["shared0", "shared1", "only_a", "only_b", "only_c"]
+    assert registers == loads
+    # only_a released after fwd_a; only_b and shared1 released after fwd_b; only_c and shared0 after fwd_c.
+    assert releases == ["only_a", "only_b", "shared1", "only_c", "shared0"]
+    assert sel.registered == {}
+    # Cached templates dropped _serialized_artifact once retained and took update_serialized=False on reuse.
+    shared_bounds = [b for b in created if b.key in ("shared0", "shared1")]
+    assert all(b.backend._serialized_artifact is None for b in shared_bounds)
+    assert ("shared0", True) in freezes and ("shared0", False) in freezes
+    assert ("shared1", True) in freezes and ("shared1", False) in freezes
+
+    # Case 2: LRU cap=1 retains only 1 template between steps (evicts shared0 when shared1 is stored after fwd_a).
+    _, loads_lru, _, releases_lru, _, _, _, _, sel_lru = run_scenario(cache_limit=1)
+    assert loads_lru == ["shared0", "shared1", "only_a", "shared0", "only_b", "only_c"]
+    assert sel_lru.registered == {}
+    assert len(releases_lru) == len(loads_lru)
+
+    # Case 3: BindingMismatch on cached shared0 during fwd_b discards & recompiles shared0 without reloading shared1.
+    _, loads_retry, _, releases_retry, _, _, recompiled, _, sel_retry = run_scenario(
+        cache_limit=32, fail_once_on=("fwd_b", "shared0"),
+    )
+    assert recompiled == ["shared0"]
+    assert loads_retry == ["shared0", "shared1", "only_a", "only_b", "shared0", "only_b", "only_c"]
+    assert loads_retry.count("shared1") == 1
+    assert sel_retry.registered == {}
+    assert len(releases_retry) == len(loads_retry)
+
+    # Case 4: Exception mid-loop releases all live cached templates cleanly via finally.
+    with pytest.raises(RuntimeError, match="synthetic warm failure"):
+        run_scenario(cache_limit=32, fail_hard_fwd="fwd_b")
+
+
+def test_prepare_ranks_stream_reuses_frozen_stage_templates_on_non_publisher(tmp_path, monkeypatch):
+    """Non-publisher rank in _prepare_ranks(stream=True) keeps frozen stage templates in memory across siblings."""
+    from types import MappingProxyType
+    import torch.distributed as dist
+    from ignition.preparation import inductor_tuning
+    from ignition.preparation.execution import GraphSignature
+
+    class StageFn:
+        def __init__(self, name):
+            self.name = name
+
+    def make_staged_owner(stage_keys):
+        stages = tuple(CompiledStage(k, StageFn(k), None, writes=None) for k in stage_keys)
+        return SimpleNamespace(compiled_stages=lambda stages=stages: stages)
+
+    s_a = make_staged_owner(("shared0", "only_a"))
+    s_b = make_staged_owner(("shared0", "only_b"))
+    functions = {"fwd_a": s_a, "fwd_b": s_b}
+    signatures = {name: GraphSignature("prefill", 1, 8) for name in functions}
+
+    loads = []
+    warm_frozen_states = []
+    freeze_calls = []
+    saved_paths = []
+    sel_holder = []
+
+    class FakeBound:
+        def __init__(self, key):
+            self.key = key
+            self.cache_hit = False
+            self.execution_identity = f"id-{key}"
+            self.capture_allocation_sizes = (1024,)
+            # On-disk artifact on non-publisher rank is unfrozen until post-loop _share_artifacts.
+            self.backend = SimpleNamespace(_tuning_frozen=False, _serialized_artifact=b"unfrozen-blob")
+            self.artifact = SimpleNamespace(key=key)
+
+        def run_for(self, owner, args=None):
+            return torch.ones((4,))
+
+    class FakeSelections:
+        def __init__(self, device, **kw):
+            self.registered = {}
+            sel_holder.append(self)
+
+        def _gather(self, value):
+            return [value]
+
+        def _check(self, failure):
+            if failure:
+                raise RuntimeError(failure)
+
+        def register(self, bound):
+            self.registered[id(bound)] = bound.key
+
+        def warm_composite(self, bounds, composite, warmup, *, before_run=None):
+            warm_frozen_states.append([(b.key, b.backend._tuning_frozen) for b in bounds])
+            # Simulate cross-rank any_bound_modified flagging shared0 on fwd_b too, proving
+            # already-frozen cached bounds still take update_serialized=False safely.
+            return frozenset(id(b) for b in bounds)
+
+        def freeze(self, bound, *, update_serialized=True):
+            freeze_calls.append((bound.key, update_serialized))
+            if update_serialized:
+                assert bound.backend._serialized_artifact is not None
+            bound.backend._tuning_frozen = True
+
+        def release(self, bound):
+            self.registered.pop(id(bound))
+
+    cache = ForwardCache.__new__(ForwardCache)
+    cache.root = tmp_path
+    cache.device = "cpu"
+    cache.headroom_bytes = 0
+    cache.options = MappingProxyType({"memory_pool": "combined"})
+    cache.compile_workers = 1
+    cache.lock_gpu_clocks = False
+
+    # Simulate rank 1 (share=1) where rank 0 (share=0) compiled and owns publishing all stage templates.
+    monkeypatch.setattr(dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(dist, "barrier", lambda group=None: None)
+    monkeypatch.setattr(aot, "_guard_code_cache", lambda p: nullcontext())
+    monkeypatch.setattr(aot, "release_unused", lambda *, generation=2: None)
+    monkeypatch.setattr(aot, "_share_artifacts", lambda *a, **kw: None)
+    monkeypatch.setattr(aot, "_save_compiled_function", lambda artifact, path: saved_paths.append(path))
+    monkeypatch.setattr(aot, "allocation_order", lambda funcs, sizes, coord=None: ("fwd_a", "fwd_b"))
+    monkeypatch.setattr(inductor_tuning, "InductorSelections", FakeSelections)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    # Pre-create stage .bin paths that rank 0 would have compiled and shared.
+    stage_rel_paths = {}
+    for owner in (s_a, s_b):
+        for st in owner.compiled_stages():
+            p = cache._stage_path(st)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"unfrozen")
+            stage_rel_paths[st.item_key, st.variant] = (str(p.relative_to(tmp_path)), True)
+
+    all_gather_calls = []
+
+    def fake_all_gather(out, obj, group=None):
+        idx = len(all_gather_calls)
+        all_gather_calls.append(idx)
+        if idx == 0:
+            # _collect selections across ranks 0 and 1 (identical items so rank 0 compiles all).
+            out[0] = obj
+            out[1] = obj
+        elif idx == 1:
+            # demand: (missing_count, resources, error)
+            out[0] = (0, None, None)
+            out[1] = (0, None, None)
+        elif idx == 2:
+            # mailed loans
+            out[0] = []
+            out[1] = []
+        elif idx == 3:
+            # heartbeat wait_for_peers
+            out[0] = obj
+            out[1] = obj
+        elif idx == 4:
+            # Outcomes: rank 0 compiled all stage items; rank 1 compiled none.
+            out[0] = (dict(stage_rel_paths), None)
+            out[1] = ({}, None)
+        elif idx == 5:
+            # Materialization errors.
+            out[0] = None
+            out[1] = None
+        else:
+            out[:] = [obj] * len(out)
+
+    from ignition.preparation import compile_pool
+    monkeypatch.setattr(compile_pool, "compiler_resources", lambda *a, **kw: None)
+    monkeypatch.setattr(compile_pool, "allocate_workers", lambda *a, **kw: [0, 0])
+    monkeypatch.setattr(aot, "_variant_compilers", lambda sels: {key: 0 for key in stage_rel_paths})
+    monkeypatch.setattr(dist, "all_gather_object", fake_all_gather)
+    monkeypatch.setattr(ForwardCache, "_allocation_sizes", lambda self, path: (1024,))
+
+    def fake_load_stage(self, group_stages, path, *, required=False, before_run=None, deferred_specs=False):
+        key = group_stages[0].key
+        loads.append(key)
+        return FakeBound(key)
+
+    monkeypatch.setattr(ForwardCache, "_load_stage", fake_load_stage)
+
+    coordinator = SimpleNamespace(
+        group=None,
+        ranks=(0, 1),
+        hosts=("host0", "host1"),
+        spans_hosts=True,
+        barrier=lambda label, ranks: None,
+    )
+    selected = cache._prepare_ranks(
+        functions,
+        signatures,
+        coordinator,
+        progress=None,
+        materialize=None,
+        warmup=nullcontext,
+        before_run=None,
+        stream=True,
+    )
+    assert set(selected) == {"fwd_a", "fwd_b"}
+    assert loads == ["shared0", "only_a", "only_b"]
+    # On fwd_b, non-publisher rank 1 sees shared0 already frozen in memory (not reloaded unfrozen from disk).
+    assert warm_frozen_states == [
+        [("shared0", False), ("only_a", False)],
+        [("shared0", True), ("only_b", False)],
+    ]
+    # Even with modified_ids containing shared0 on fwd_b, cached frozen shared0 used update_serialized=False.
+    assert ("shared0", True) in freeze_calls
+    assert ("shared0", False) in freeze_calls
+    assert saved_paths == []
+    assert sel_holder[0].registered == {}
+
+
+def test_capture_forwards_reuses_deferred_stage_templates_and_retains_owners(tmp_path, monkeypatch):
+    """capture_forwards reuses materialized stage templates across sibling graphs and retires each on last use."""
+    from types import MappingProxyType
+    from ignition.preparation import capture
+    from ignition.preparation.aot import BoundForward, _CapturedForwardResources, _GuardedForwardCall
+    from ignition.preparation.execution import GraphSignature
+
+    def run_capture(*, cache_limit, fail_on_name=None):
+        loads = []
+        retired_backends = []
+        aot_gc = []
+        captured_calls = []
+        recorded_owners = {}
+
+        class FakeBackend:
+            def __init__(self, key):
+                self.key = key
+                self._cuda_allocation_sizes = (1024,)
+                self._retired_after_capture = False
+
+            def retire_after_capture(self):
+                if not self._retired_after_capture:
+                    self._retired_after_capture = True
+                    retired_backends.append(self.key)
+
+        class StageFn:
+            def __init__(self, key):
+                self.key = key
+
+        def make_owner(keys):
+            stages = tuple(CompiledStage(k, StageFn(k), None, writes=None) for k in keys)
+            return SimpleNamespace(compiled_stages=lambda stages=stages: stages)
+
+        cache = ForwardCache.__new__(ForwardCache)
+        cache.root = tmp_path
+        cache.device = "cpu"
+        cache.options = MappingProxyType({"memory_pool": "combined"})
+
+        owners = {
+            "fwd_a": make_owner(("s0", "s1", "only_a")),
+            "fwd_b": make_owner(("s0", "s1", "only_b")),
+            "fwd_c": make_owner(("s0", "only_c")),
+        }
+
+        def make_deferred(name):
+            stages = owners[name].compiled_stages()
+            return DeferredCompositeForward(
+                cache=cache,
+                owner=owners[name],
+                template_paths=tuple((s.template_key, tmp_path / f"{s.key}.bin") for s in stages),
+                cache_hit=True,
+                capture_allocation_sizes=(1024,),
+            )
+
+        deferred_map = {name: make_deferred(name) for name in owners}
+        signatures = {name: GraphSignature("prefill", 1, 8) for name in owners}
+
+        def fake_load_stage(self, group_stages, path, *, required=False, before_run=None, deferred_specs=False):
+            key = group_stages[0].key
+            loads.append(key)
+            if not aot._DEFER_STAGE_RELEASE.get():
+                aot.release_unused(generation=0)
+            backend = FakeBackend(key)
+
+            def run_fn(owner, key=key):
+                if aot._CHECK_BINDINGS.get():
+                    raise aot._BindingsChecked
+                if fail_on_name is not None and key == fail_on_name:
+                    raise RuntimeError("synthetic capture failure")
+                captured_calls.append(key)
+                return None
+
+            guarded = _GuardedForwardCall(
+                function=run_fn,
+                guards=SimpleNamespace(check=lambda a: True),
+                backend=backend,
+            )
+            return BoundForward(artifact=guarded, owner=group_stages[0].forward, cache_hit=True)
+
+        class FakeForwardCache:
+            def __init__(self, **kw):
+                pass
+
+            def prepare_many(self, forwards, sigs, **kw):
+                return dict(deferred_map)
+
+        stream = SimpleNamespace(wait_stream=lambda s: None, synchronize=lambda: None)
+        monkeypatch.setattr(aot, "_STREAMED_STAGE_CACHE_LIMIT", cache_limit)
+        monkeypatch.setattr(aot, "release_unused", lambda *, generation=2: aot_gc.append(generation))
+        monkeypatch.setattr(aot, "_guard_code_cache", lambda p: nullcontext())
+        monkeypatch.setattr(ForwardCache, "_load_stage", fake_load_stage)
+        monkeypatch.setattr(capture, "ForwardCache", FakeForwardCache)
+        monkeypatch.setattr(capture, "release_unused", lambda *, generation=2: None)
+        monkeypatch.setattr(capture, "_capture_order", lambda names, comp, coord: ("fwd_a", "fwd_b", "fwd_c"))
+        monkeypatch.setattr(capture, "_warmup_stream", lambda device: stream)
+        monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda *a, **kw: None)
+        monkeypatch.setattr(capture, "_seed_auxiliary_workspaces", lambda *a, **kw: None)
+        monkeypatch.setattr(capture, "_should_trim_cublas_workspaces", lambda *a, **kw: False)
+        monkeypatch.setattr(capture, "_track_capture_min_compute_sms", lambda: nullcontext({}))
+        monkeypatch.setattr(capture, "_track_capture_cooperative_policies", lambda: nullcontext({}))
+        monkeypatch.setattr(capture, "_track_capture_kernel_sm_bindings", lambda: nullcontext([]))
+        monkeypatch.setattr(
+            capture,
+            "_track_capture_grammar_delivery",
+            lambda: nullcontext(SimpleNamespace(freeze=lambda: SimpleNamespace(published_mailboxes=(), waited_events=()))),
+        )
+        monkeypatch.setattr(capture, "_register_captured_graph", lambda *a, **kw: None)
+        monkeypatch.setattr(capture, "_record_captured_pool", lambda *a, **kw: None)
+        monkeypatch.setattr(capture, "_cleanup_partial_capture", lambda *a, **kw: None)
+        monkeypatch.setattr(capture.torch.cuda, "current_stream", lambda device: stream)
+        monkeypatch.setattr(capture.torch.cuda, "stream", lambda s: nullcontext())
+        monkeypatch.setattr(capture.torch.cuda, "synchronize", lambda device=None: None)
+        monkeypatch.setattr(capture.torch.cuda, "mem_get_info", lambda device: (1 << 30, 2 << 30))
+        monkeypatch.setattr(capture.torch.cuda, "memory_allocated", lambda device: 0)
+        monkeypatch.setattr(capture.torch.cuda, "memory_reserved", lambda device: 0)
+        monkeypatch.setattr(capture.torch.cuda, "CUDAGraph", lambda **kw: SimpleNamespace())
+        monkeypatch.setattr(capture.torch.cuda, "graph", lambda g, **kw: nullcontext())
+        monkeypatch.setattr(capture.torch.distributed, "is_initialized", lambda: False)
+        monkeypatch.setattr(
+            capture,
+            "record_export_graph",
+            lambda graph, storage, *, owners=(): (recorded_owners.setdefault(len(recorded_owners), owners), graph)[1],
+        )
+
+        session = SimpleNamespace(
+            namespace=SimpleNamespace(to_dict=lambda: {}),
+            autotune=False,
+            capture=nullcontext,
+        )
+        warmup_storage = SimpleNamespace(transient=nullcontext)
+        try:
+            graphs, compiled = capture.capture_forwards(
+                owners,
+                signatures,
+                session=session,
+                device="cpu",
+                stream=stream,
+                pool=None,
+                retain_graphs=True,
+                warmup_storage=warmup_storage,
+            )
+        except RuntimeError:
+            # s0 and s1 were retained across fwd_a and must be retired by finally on fwd_b failure.
+            assert set(retired_backends) >= {"only_a", "s0", "s1"}
+            raise
+        return graphs, compiled, loads, retired_backends, aot_gc, recorded_owners
+
+    # Case 1: Reuse across 3 graphs (5 loads instead of 8; s0 shared & retired once on last use).
+    _, compiled, loads, retired, aot_gc, recorded_owners = run_capture(cache_limit=32)
+    assert loads == ["s0", "s1", "only_a", "only_b", "only_c"]
+    assert retired == ["only_a", "s1", "only_b", "s0", "only_c"]
+    # 1 GC per materialization that loaded from disk (3) + 1 GC per retirement step (3) = 6 (not 16).
+    assert aot_gc == [0, 1, 0, 1, 0, 1]
+    s0_key = next(k for k in compiled["fwd_a"].templates if k[0] == "s0")
+    assert compiled["fwd_a"].templates[s0_key] is compiled["fwd_c"].templates[s0_key]
+    assert isinstance(compiled["fwd_a"].templates[s0_key].artifact, _CapturedForwardResources)
+    # Export graph owners retain the retired BoundForward across all three graphs.
+    assert recorded_owners[0][0] is compiled["fwd_a"]
+    assert recorded_owners[2][0] is compiled["fwd_c"]
+
+    # Case 2: LRU cap=1 evicts & retires s0 early after fwd_a, then reloads a fresh s0 for fwd_b/fwd_c.
+    _, compiled_lru, loads_lru, retired_lru, _, _ = run_capture(cache_limit=1)
+    assert loads_lru == ["s0", "s1", "only_a", "s0", "only_b", "only_c"]
+    assert len(retired_lru) == len(loads_lru)
+    s0_key_lru = next(k for k in compiled_lru["fwd_a"].templates if k[0] == "s0")
+    assert compiled_lru["fwd_a"].templates[s0_key_lru] is not compiled_lru["fwd_c"].templates[s0_key_lru]
+    assert isinstance(compiled_lru["fwd_a"].templates[s0_key_lru].artifact, _CapturedForwardResources)
+    assert isinstance(compiled_lru["fwd_c"].templates[s0_key_lru].artifact, _CapturedForwardResources)
+
+    # Case 3: Exception mid-capture retires all remaining cached templates in finally.
+    with pytest.raises(RuntimeError, match="synthetic capture failure"):
+        run_capture(cache_limit=32, fail_on_name="only_b")
+
+
+class _ReuseStemStage:
+    def __init__(self, x, w):
+        self.x = x
+        self.w = w
+
+    def __call__(self):
+        return self.x * self.w + 1.0
+
+
+class _ReuseBodyStage:
+    def __init__(self, scale):
+        self.scale = scale
+
+    def __call__(self, h):
+        return h * self.scale + 0.5
+
+
+class _ReuseTailStage:
+    def __init__(self, out, bias):
+        self.out = out
+        self.bias = bias
+
+    def __call__(self, h):
+        self.out.copy_(h + self.bias)
+        return self.out
+
+
+class _ReuseStagedPairForward:
+    def __init__(self, x, w, scales, out, bias, tail_key):
+        self.x = x
+        self.w = w
+        self.scales = scales
+        self.out = out
+        self.bias = bias
+        self.tail_key = tail_key
+        self._stem = _ReuseStemStage(x, w)
+        self._bodies = tuple(_ReuseBodyStage(s) for s in scales)
+        self._tail = _ReuseTailStage(out, bias)
+        self._spec = StageTensorSpec(x.shape, x.dtype, x.device)
+
+    def __call__(self):
+        h = self._stem()
+        for body in self._bodies:
+            h = body(h)
+        return self._tail(h)
+
+    def compiled_stages(self):
+        stages = [CompiledStage("stem", self._stem, None, writes="carry")]
+        for body in self._bodies:
+            stages.append(CompiledStage("body", body, (self._spec,), reads=("carry",), writes="carry"))
+        stages.append(CompiledStage(self.tail_key, self._tail, (self._spec,), reads=("carry",), writes=None))
+        return tuple(stages)
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="CUDA tests require FLARE_RUN_CUDA_TESTS=1 and a CUDA GPU",
+)
+def test_staged_template_reuse_streamed_cuda(tmp_path, monkeypatch):
+    """Real CUDA end-to-end test: streamed warmup & graph capture reuse shared templates and replay identically."""
+    from ignition.preparation import capture
+    from ignition.preparation.execution import GraphSignature
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(0)
+
+    x = torch.randn((4, 16), device=device, dtype=torch.float32)
+    w = torch.randn((4, 16), device=device, dtype=torch.float32)
+    scales_a = tuple(torch.randn((4, 16), device=device, dtype=torch.float32) for _ in range(3))
+    scales_b = tuple(torch.randn((4, 16), device=device, dtype=torch.float32) for _ in range(3))
+    out_a = torch.zeros_like(x)
+    out_b = torch.zeros_like(x)
+    bias_a = torch.randn((4, 16), device=device, dtype=torch.float32)
+    bias_b = torch.randn((4, 16), device=device, dtype=torch.float32)
+
+    fwd_a = _ReuseStagedPairForward(x, w, scales_a, out_a, bias_a, tail_key="tail_a")
+    fwd_b = _ReuseStagedPairForward(x, w, scales_b, out_b, bias_b, tail_key="tail_b")
+    ref_a = fwd_a().clone()
+    ref_b = fwd_b().clone()
+    out_a.zero_()
+    out_b.zero_()
+
+    load_keys = []
+    orig_load_stage = ForwardCache._load_stage
+
+    def counting_load_stage(self, stages, path, *, required=False, before_run=None, deferred_specs=False):
+        if required:
+            first = stages[0][1] if isinstance(stages[0], tuple) else stages[0]
+            load_keys.append(first.key)
+        return orig_load_stage(self, stages, path, required=required, before_run=before_run, deferred_specs=deferred_specs)
+
+    monkeypatch.setattr(ForwardCache, "_load_stage", counting_load_stage)
+
+    session = SimpleNamespace(
+        namespace=SimpleNamespace(to_dict=lambda: {"test": "staged_reuse"}),
+        autotune=False,
+        capture=nullcontext,
+        headroom_bytes=0,
+        requested_compile_workers=1,
+    )
+    stream = torch.cuda.Stream(device=device)
+    pool = torch.cuda.graph_pool_handle()
+    signatures = {
+        "fwd_a": GraphSignature("prefill", 1, 4),
+        "fwd_b": GraphSignature("prefill", 1, 4),
+    }
+    graphs, compiled = capture.capture_forwards(
+        {"fwd_a": fwd_a, "fwd_b": fwd_b},
+        signatures,
+        session=session,
+        device=device,
+        stream=stream,
+        pool=pool,
+        cache_root=tmp_path,
+        report_catalog=False,
+    )
+    # 4 unique templates (stem, body, tail_a, tail_b): loaded once during warmup + once during capture = 8
+    # (without reuse, stem + body would reload on fwd_b in both phases = 12 loads).
+    assert len(load_keys) == 8, f"expected 8 loads (4 warm + 4 capture), got {len(load_keys)}: {load_keys}"
+    assert load_keys.count("stem") == 2
+    assert load_keys.count("body") == 2
+
+    out_a.zero_()
+    out_b.zero_()
+    with torch.cuda.stream(stream):
+        graphs["fwd_a"].replay()
+        graphs["fwd_b"].replay()
+    stream.synchronize()
+    assert torch.allclose(out_a, ref_a, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(out_b, ref_b, atol=1e-5, rtol=1e-5)

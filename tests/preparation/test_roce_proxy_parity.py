@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Verify native Rust RoCE proxy ABI-15 contract and Ignition RoCE runtime wiring."""
+"""Verify native Rust RoCE proxy ABI 15/16 contract and Ignition RoCE runtime wiring."""
 
 from __future__ import annotations
 
@@ -24,12 +24,41 @@ def test_vendored_c_roce_proxy_is_removed_in_favor_of_native_rust():
 
 def test_native_rust_roce_proxy_abi_and_layout_match_ignition_roce():
     import flare_heliopause
-    from ignition.components.roce._proxy import ABI_VERSION, Layout, load
+    from b12x.comm.roce import _proxy as b12x_proxy
+    from ignition.components import roce as ignition_roce
+    from ignition.components.roce._proxy import (
+        ABI_VERSION,
+        SUPPORTED_ABI_VERSIONS,
+        Layout,
+        for_abi,
+        load,
+    )
 
-    assert int(flare_heliopause.roce_abi_version()) == ABI_VERSION == 15
-    assert int(flare_heliopause.roce_blob_bytes()) == 1176
-    assert load().roce_abi_version() == 15
-    assert load().roce_blob_bytes() == 1176
+    assert int(flare_heliopause.roce_abi_version()) == ABI_VERSION == 16
+    assert (
+        tuple(int(v) for v in flare_heliopause.roce_supported_abi_versions())
+        == SUPPORTED_ABI_VERSIONS
+        == (15, 16)
+    )
+    assert int(flare_heliopause.roce_blob_bytes()) == 2232
+    assert load().roce_abi_version() == 16
+    assert load().roce_blob_bytes() == 2232
+    for abi in (15, 16):
+        backend = for_abi(abi)
+        assert backend.ABI_VERSION == abi
+        assert backend.load().roce_abi_version() == abi
+        assert backend.load().roce_blob_bytes() == 2232
+    assert ignition_roce.PROXY_ABI_VERSION == int(b12x_proxy.ABI_VERSION)
+    assert ignition_roce.PROXY_ABI_VERSION in SUPPORTED_ABI_VERSIONS
+
+    for bad_abi in (14, 17, True):
+        with pytest.raises(ValueError, match="RoCE proxy ABI"):
+            for_abi(bad_abi)
+        with pytest.raises(ValueError, match="RoCE proxy ABI"):
+            load(bad_abi)
+    for bad_abi in (14, 17):
+        with pytest.raises(ValueError, match="unsupported preparation RoCE proxy ABI"):
+            flare_heliopause.roce_layout(4, 4096, 0, 0, bad_abi)
 
     for world, slot_bytes, pipe_bytes, varlen_bytes in (
         (2, 4096, 0, 0),
@@ -38,13 +67,18 @@ def test_native_rust_roce_proxy_abi_and_layout_match_ignition_roce():
         (16, 2 << 20, 16 << 20, 0),
     ):
         raw = flare_heliopause.roce_layout(world, slot_bytes, pipe_bytes, varlen_bytes)
+        raw15 = flare_heliopause.roce_layout(world, slot_bytes, pipe_bytes, varlen_bytes, 15)
+        raw16 = flare_heliopause.roce_layout(world, slot_bytes, pipe_bytes, varlen_bytes, 16)
+        assert raw == raw15 == raw16
         layout = Layout(world, slot_bytes, pipe_bytes, varlen_bytes)
+        layout15 = for_abi(15).Layout(world, slot_bytes, pipe_bytes, varlen_bytes)
+        layout16 = for_abi(16).Layout(world, slot_bytes, pipe_bytes, varlen_bytes)
         assert len(raw) == 17
-        assert layout.recv_off == raw[0] == 0
-        assert layout.flag_off == raw[1]
-        assert layout.send_off == raw[2]
-        assert layout.ctrl_off == raw[3]
-        assert layout.total_bytes == raw[4]
+        assert layout.recv_off == layout15.recv_off == layout16.recv_off == raw[0] == 0
+        assert layout.flag_off == layout15.flag_off == layout16.flag_off == raw[1]
+        assert layout.send_off == layout15.send_off == layout16.send_off == raw[2]
+        assert layout.ctrl_off == layout15.ctrl_off == layout16.ctrl_off == raw[3]
+        assert layout.total_bytes == layout15.total_bytes == layout16.total_bytes == raw[4]
         assert layout.flag_stride == raw[5] == 128
         assert layout.slots == raw[6] == 2
         assert layout.pipe_send_off == raw[7] == layout.ctrl_off + 8192
@@ -210,7 +244,19 @@ def test_create_roce_runtime_opens_the_devices_the_host_configuration_selects(mo
 
 
 def test_roce_components_do_not_read_ambient_env_switches(monkeypatch):
-    from ignition.components.roce import _proxy, roce_oneshot
+    import inspect
+    from b12x.comm.roce import ProxyBackend, roce_oneshot
+    from ignition.components import roce
+    from ignition.components.roce import _proxy
+
+    assert isinstance(_proxy, ProxyBackend)
+    assert issubclass(roce.AllReduce, roce_oneshot.RoceOneshotAllReduce)
+    sig = inspect.signature(roce.AllReduce.__init__).parameters
+    for expected in ("hca_names", "gid_index", "gid_indices", "traffic_class", "spin_limit"):
+        assert expected in sig
+    assert roce.intrinsics.PACK_BYTES == 16
+    assert roce.intrinsics.HOST_POLL_SLEEP_NS == 128
+    assert roce.intrinsics.GPU_WAKE_SLEEP_NS == 64
 
     for var in (
         "B12X_ROCE_TRAFFIC_CLASS",
@@ -230,13 +276,43 @@ def test_roce_components_do_not_read_ambient_env_switches(monkeypatch):
         _proxy._validate_traffic_class(256)
     with pytest.raises(ValueError, match="traffic_class"):
         _proxy._validate_traffic_class(True)
-    # _resolve_hcas_and_gids must use explicit arguments only and ignore ambient env vars.
+    # Ignition helpers must ignore ambient env vars (use_env=False).
     hcas, gids = roce_oneshot._resolve_hcas_and_gids(
         hca_names=("mlx5_0", "mlx5_1"),
         gid_indices=(3, 5),
+        use_env=False,
     )
     assert hcas == ("mlx5_0", "mlx5_1")
     assert gids == (3, 5)
+    monkeypatch.setattr(roce_oneshot, "_discover_hcas_with_gids", lambda **kw: (("mlx5_9", 4),))
+    assert roce.default_gid_index() == 4
+    assert roce.discover_hcas() == ("mlx5_9",)
+    import torch
+
+    queried_indices = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx: (queried_indices.append(idx), SimpleNamespace(is_integrated=True))[1],
+    )
+    assert roce.is_supported() is True
+    assert roce.is_supported("cuda") is True
+    assert roce.is_supported(torch.device("cuda")) is True
+    assert roce.is_supported(1) is True
+    assert roce.is_supported("cuda:3") is True
+    assert queried_indices == [2, 2, 2, 1, 3]
+    queried_indices.clear()
+    assert roce.is_supported("cpu") is False
+    assert roce.is_supported(torch.device("cpu")) is False
+    assert queried_indices == []
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: SimpleNamespace(is_integrated=False),
+    )
+    assert roce.is_supported() is False
 
 
 def test_proxy_reports_runtime_error_when_heliopause_lacks_roce_proxy(monkeypatch):
@@ -244,7 +320,7 @@ def test_proxy_reports_runtime_error_when_heliopause_lacks_roce_proxy(monkeypatc
 
     fake_heliopause = SimpleNamespace(
         roce_abi_version=lambda: _proxy.ABI_VERSION,
-        roce_blob_bytes=lambda: 1176,
+        roce_blob_bytes=lambda: 2232,
     )
     monkeypatch.setattr(_proxy, "flare_heliopause", fake_heliopause)
     with pytest.raises(RuntimeError, match="RoceProxy"):
@@ -259,14 +335,50 @@ def test_proxy_reports_runtime_error_when_heliopause_lacks_roce_proxy(monkeypatc
         )
 
 
+def test_proxy_for_abi_forwards_explicit_abi_to_heliopause(monkeypatch):
+    from ignition.components.roce import _proxy
+
+    calls: list[tuple] = []
+
+    class _FakeNativeProxy:
+        def __init__(self, *args):
+            calls.append(args)
+
+        def close(self):
+            pass
+
+    fake_heliopause = SimpleNamespace(
+        roce_abi_version=lambda: 16,
+        roce_supported_abi_versions=lambda: [15, 16],
+        roce_blob_bytes=lambda: 2232,
+        RoceProxy=_FakeNativeProxy,
+    )
+    monkeypatch.setattr(_proxy, "flare_heliopause", fake_heliopause)
+    for abi in (15, 16):
+        p = _proxy.for_abi(abi).Proxy(
+            world_size=2,
+            rank=0,
+            hca_names=("mlx5_0",),
+            gid_index=3,
+            region_ptr=0x1000,
+            region_bytes=4096,
+            slot_bytes=4096,
+        )
+        assert p.abi == abi
+        p.close()
+    assert len(calls) == 2
+    assert calls[0][-1] == 15
+    assert calls[1][-1] == 16
+
+
 def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeypatch):
     import contextlib
     import inspect
     import threading
     import torch
-    from ignition.components.roce import _preparation as roce_prep
-    from ignition.components.roce import _ring_scatter_gather_cute as rsg
-    from ignition.components.roce.roce_oneshot import (
+    from b12x.comm.roce import _preparation as roce_prep
+    from b12x.comm.roce import _ring_scatter_gather_cute as rsg
+    from b12x.comm.roce.roce_oneshot import (
         DEFAULT_RING_AG_MIN_BYTES,
         DEFAULT_RING_CHUNK_BYTES,
         DEFAULT_RING_RS_MIN_BYTES,
@@ -528,7 +640,7 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
 @pytest.mark.parametrize("dtype_name", ["bfloat16", "float16", "float32"])
 def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name, rank):
     import torch
-    from ignition.components.roce import _ring_scatter_gather_cute as rsg
+    from b12x.comm.roce import _ring_scatter_gather_cute as rsg
     from ignition.components.roce._proxy import Layout
 
     if not torch.cuda.is_available():
@@ -729,7 +841,7 @@ def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name, rank):
 )
 def test_closed_ring_ring2_bf16_tolerance_256k_to_640k_cuda(rows, hidden):
     import torch
-    from ignition.components.roce import _ring2_cute as ring2
+    from b12x.comm.roce import _ring2_cute as ring2
     from ignition.components.roce._proxy import Layout
 
     if not torch.cuda.is_available():
@@ -826,8 +938,8 @@ def test_closed_ring_ring2_bf16_tolerance_256k_to_640k_cuda(rows, hidden):
 
 
 def test_roce_oneshot_grid_blocks_threshold():
-    from ignition.components.roce._oneshot_cute import PACK_BYTES
-    from ignition.components.roce.roce_oneshot import DEFAULT_BLOCKS, DEFAULT_THREADS, _grid_blocks
+    from b12x.comm.roce.intrinsics import PACK_BYTES
+    from b12x.comm.roce.roce_oneshot import DEFAULT_BLOCKS, DEFAULT_THREADS, _grid_blocks
 
     # Payloads up to 16 KiB (1024 packs = 2 packs/thread at 512 threads) stay on one block.
     for nbytes in (16, 10 * 1024, 16 * 1024):
@@ -843,7 +955,7 @@ def test_roce_oneshot_grid_blocks_threshold():
 
 
 def test_roce_spin_sleep_ns_validation():
-    from ignition.components.roce._cute_intrinsics import (
+    from b12x.comm.roce.intrinsics import (
         spin_until_eq_acquire_gpu_u64,
         spin_until_eq_acquire_sys_u64,
     )

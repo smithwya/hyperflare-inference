@@ -86,6 +86,7 @@ def derive(configuration: Configuration, model: ResolvedModel, host: Host, *,
            gpus: str | None = None,
            parameters: RecipeParameters | None = None,
            tuning_gpus: str | None = None,
+           compile_gpus: str | None = None,
            cache_states: int | None = None,
            explicit_flags: frozenset[str] = frozenset(),
            lcm_shards: int | None = None) -> planning.Plan:
@@ -103,7 +104,8 @@ def derive(configuration: Configuration, model: ResolvedModel, host: Host, *,
         lcm_shards=lcm_shards,
     )
     result = replace(result, hub_cache=configuration.directory("hub_cache"))
-    return tuning_devices(result, host, tuning_gpus)
+    result = tuning_devices(result, host, tuning_gpus)
+    return compile_devices(result, host, compile_gpus)
 
 
 def tuning_devices(plan: planning.Plan, host: Host, flag: str | None) -> planning.Plan:
@@ -123,13 +125,74 @@ def tuning_devices(plan: planning.Plan, host: Host, flag: str | None) -> plannin
     selected = tuple(available[index] for index in indices)
     for position, gpu in enumerate(selected[count:], start=count):
         owner = plan.gpus[position % count]
-        if (gpu.name, gpu.capability) != (owner.name, owner.capability):
+        if gpu.cuda_cores is not None and owner.cuda_cores is not None:
+            compatible = (
+                (gpu.capability, gpu.integrated, gpu.cuda_cores)
+                == (owner.capability, owner.integrated, owner.cuda_cores)
+            )
+        else:
+            compatible = (
+                (gpu.name, gpu.capability, gpu.integrated)
+                == (owner.name, owner.capability, owner.integrated)
+            )
+        if not compatible:
             raise UsageError("each tuning replica must match its corresponding serving GPU model and architecture")
+        if plan.autotune_effort != "off":
+            gpu_power = (
+                ("power_mw", gpu.power_limit_mw)
+                if gpu.power_limit_mw is not None
+                else ("product", gpu.name)
+            )
+            owner_power = (
+                ("power_mw", owner.power_limit_mw)
+                if owner.power_limit_mw is not None
+                else ("product", owner.name)
+            )
+            if gpu_power != owner_power:
+                raise UsageError(
+                    "tuning replicas require identical enforced power limits during autotuning "
+                    "(apply a uniform nvidia-smi -pl cap or pass --autotune-effort off)"
+                )
         minimum = (plan.fixed_bytes + plan.headroom_bytes + plan.reserve_bytes
                    + plan.minimum_pages * plan.costs.page_bytes)
         if gpu.free_bytes < minimum:
             raise UsageError(f"tuning GPU {gpu.index} needs at least {minimum >> 20} MiB free for a model replica")
     return replace(plan, tuning_gpus=selected if len(selected) > count else ())
+
+
+def compile_devices(plan: planning.Plan, host: Host, flag: str | None) -> planning.Plan:
+    """Validate and bind local helper GPUs for `CompilePool` forward compilation."""
+    if flag is None:
+        return plan
+    indices = planning.parse_gpus(flag, flag="--compile-gpus")
+    available = {gpu.index: gpu for gpu in host.gpus}
+    if any(index not in available for index in indices):
+        raise UsageError("--compile-gpus names a GPU outside the visible device list")
+    selected = tuple(available[index] for index in indices)
+    non_serving_tuning = plan.tuning_gpus[plan.world_size:]
+    tuning_by_index = {gpu.index: gpu for gpu in non_serving_tuning}
+    tuning_by_uuid = {gpu.uuid.strip().lower(): gpu for gpu in non_serving_tuning if gpu.uuid}
+    for gpu in selected:
+        matched = tuning_by_index.get(gpu.index)
+        if matched is None and gpu.uuid:
+            matched = tuning_by_uuid.get(gpu.uuid.strip().lower())
+        if matched is not None:
+            raise UsageError(
+                f"compile GPU {gpu.index} overlaps non-serving --tuning-gpus replica GPU "
+                f"{matched.index}; choose disjoint GPUs or omit --tuning-gpus"
+            )
+        for owner in plan.gpus:
+            if (gpu.name, gpu.capability, gpu.integrated) != (
+                owner.name,
+                owner.capability,
+                owner.integrated,
+            ):
+                raise UsageError(
+                    f"compile GPU {gpu.index} ({gpu.name}, SM{gpu.capability[0]}{gpu.capability[1]}) "
+                    f"does not match serving GPU {owner.index} "
+                    f"({owner.name}, SM{owner.capability[0]}{owner.capability[1]})"
+                )
+    return replace(plan, compile_gpus=selected)
 
 
 def fetch(model: ResolvedModel, hub_cache, *, progress_bars: bool = True) -> str:

@@ -100,29 +100,17 @@ pub fn lower_priority(nice: i32) {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const POPULATE_CHUNK_BYTES: usize = 64 << 20;
 
+use crate::thp::{
+    ThpDefrag, ThpEnabled, is_kernel_default_opportunistic, parse_active_sysfs_token,
+    parse_thp_defrag, parse_thp_enabled, read_hpage_pmd_size_under,
+    should_advise_hugepage_nonblocking, thp_defrag_nonblocking, validate_hpage_pmd_size,
+};
+#[cfg(test)]
+use crate::thp::{default_hpage_pmd_size, parse_hpage_pmd_size};
+
 /// Upper bound on adaptive hugepage chunk size (unless the kernel PMD size is larger).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const ADAPTIVE_MAX_CHUNK_BYTES: usize = 16 << 20;
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ThpEnabled {
-    Always,
-    Madvise,
-    Never,
-    Unknown,
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ThpDefrag {
-    Always,
-    Defer,
-    DeferPlusMadvise,
-    Madvise,
-    Never,
-    Unknown,
-}
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,84 +182,13 @@ impl Drop for MappingGuard {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_active_sysfs_token(contents: &str) -> Option<&str> {
-    contents
-        .split_whitespace()
-        .find_map(|token| token.strip_prefix('[')?.strip_suffix(']'))
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_thp_enabled(contents: &str) -> ThpEnabled {
-    match parse_active_sysfs_token(contents) {
-        Some("always") => ThpEnabled::Always,
-        Some("madvise") => ThpEnabled::Madvise,
-        Some("never") => ThpEnabled::Never,
-        _ => ThpEnabled::Unknown,
-    }
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn is_thp_shmem_denied(contents: &str) -> bool {
     parse_active_sysfs_token(contents) == Some("deny")
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn thp_defrag_nonblocking(defrag: ThpDefrag) -> bool {
-    matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never)
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn should_advise_hugepage_nonblocking(enabled: ThpEnabled, defrag: ThpDefrag) -> bool {
-    // Conservatively require known `always` or `madvise` (failing closed on `Unknown`),
-    // unlike `select_population_mode` which falls back eagerly when sysfs is unrecognized.
-    matches!(enabled, ThpEnabled::Always | ThpEnabled::Madvise) && thp_defrag_nonblocking(defrag)
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn should_advise_shared_hugepage_nonblocking(shmem_denied: bool, defrag: ThpDefrag) -> bool {
     !shmem_denied && thp_defrag_nonblocking(defrag)
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_thp_defrag(contents: &str) -> ThpDefrag {
-    match parse_active_sysfs_token(contents) {
-        Some("always") => ThpDefrag::Always,
-        Some("defer") => ThpDefrag::Defer,
-        Some("defer+madvise") => ThpDefrag::DeferPlusMadvise,
-        Some("madvise") => ThpDefrag::Madvise,
-        Some("never") => ThpDefrag::Never,
-        _ => ThpDefrag::Unknown,
-    }
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn validate_hpage_pmd_size(hpage_pmd_size: usize, base_page_size: usize) -> Option<usize> {
-    if base_page_size.is_power_of_two()
-        && hpage_pmd_size.is_power_of_two()
-        && hpage_pmd_size > base_page_size
-    {
-        Some(hpage_pmd_size)
-    } else {
-        None
-    }
-}
-
-/// Derive the default Linux PMD hugepage size from the base page size when
-/// `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size` is unreadable:
-/// 2 MiB on 4 KiB kernels, 32 MiB on 16 KiB kernels, and 512 MiB on 64 KiB kernels.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn default_hpage_pmd_size(base_page_size: usize) -> Option<usize> {
-    if !base_page_size.is_power_of_two() || base_page_size < 8 {
-        return None;
-    }
-    let derived = (base_page_size / 8).checked_mul(base_page_size)?;
-    validate_hpage_pmd_size(derived, base_page_size)
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_hpage_pmd_size(contents: &str, base_page_size: usize) -> Option<usize> {
-    let parsed = contents.trim().parse::<usize>().ok()?;
-    validate_hpage_pmd_size(parsed, base_page_size)
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -286,9 +203,7 @@ fn select_population_mode(
     if thp_defrag_nonblocking(defrag) {
         return PopulationMode::EagerHugepage;
     }
-    if enabled == ThpEnabled::Always
-        && matches!(defrag, ThpDefrag::Madvise | ThpDefrag::DeferPlusMadvise)
-    {
+    if is_kernel_default_opportunistic(enabled, defrag) {
         return PopulationMode::KernelDefaultOpportunistic;
     }
     let fallback_needs_nohugepage = matches!(enabled, ThpEnabled::Always | ThpEnabled::Unknown)
@@ -475,10 +390,10 @@ fn classify_chunk_elapsed(elapsed: Duration, chunk_bytes: usize) -> ChunkStallCh
 
 #[cfg(target_os = "linux")]
 fn read_hpage_pmd_size(base_page_size: usize) -> Option<usize> {
-    match std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size") {
-        Ok(contents) => parse_hpage_pmd_size(&contents, base_page_size),
-        Err(_) => default_hpage_pmd_size(base_page_size),
-    }
+    read_hpage_pmd_size_under(
+        Path::new("/sys/kernel/mm/transparent_hugepage"),
+        base_page_size,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -718,7 +633,7 @@ fn populate_chunk(ptr: *mut u8, len: usize, page_size: usize) -> io::Result<()> 
         let error = io::Error::last_os_error();
         match error.raw_os_error() {
             Some(libc::EINTR) => continue,
-            Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+            Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EPERM) => {
                 populate_chunk_volatile(ptr, len, page_size);
                 return Ok(());
             }
@@ -746,6 +661,52 @@ fn populate_chunks(
         // `chunk_bytes` are page-aligned.
         populate_chunk(unsafe { ptr.add(offset) }, step, page_size)?;
         offset += step;
+    }
+    Ok(())
+}
+
+/// Pre-fault an arbitrary writable byte range `[ptr, ptr + len)` into resident host RAM without
+/// touching any byte outside `[ptr, ptr + len)`.
+///
+/// Touches unaligned leading and trailing partial pages via volatile byte writes and populates
+/// the fully contained page-aligned interior with `MADV_POPULATE_WRITE` in `64 MiB` chunks on
+/// Linux (retrying `EINTR` and falling back to per-page volatile writes on
+/// `EINVAL`/`ENOSYS`/`EPERM`).
+///
+/// # Safety
+///
+/// When `len > 0`, `[ptr, ptr + len)` must be valid for writable access for the duration of the
+/// call and not concurrently aliased by immutable references or conflicting writes.
+pub unsafe fn prefault_writable_range(ptr: *mut u8, len: usize) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let ps = page_size().max(1);
+    let start = ptr as usize;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "prefault range overflow"))?;
+    let aligned_start = start.checked_next_multiple_of(ps).unwrap_or(end).min(end);
+    let aligned_end = (end / ps) * ps;
+    if start < aligned_start {
+        // SAFETY: `start < end`, so `ptr` lies inside `[ptr, ptr + len)`.
+        unsafe {
+            ptr.write_volatile(0);
+        }
+    }
+    if aligned_start < aligned_end {
+        let interior_len = aligned_end - aligned_start;
+        // SAFETY: `[aligned_start, aligned_end)` is page-aligned and contained inside
+        // `[ptr, ptr + len)`, and deriving via `ptr.add(...)` preserves `ptr`'s provenance.
+        let interior_ptr = unsafe { ptr.add(aligned_start - start) };
+        populate_chunks(interior_ptr, interior_len, POPULATE_CHUNK_BYTES, ps)?;
+    }
+    if aligned_end < end && aligned_end >= aligned_start {
+        // SAFETY: `start <= aligned_start <= aligned_end < end`, so `ptr.add(aligned_end - start)`
+        // lies inside `[ptr, ptr + len)` on the trailing partial page with `ptr`'s provenance.
+        unsafe {
+            ptr.add(aligned_end - start).write_volatile(0);
+        }
     }
     Ok(())
 }
@@ -983,9 +944,7 @@ pub fn thp_prefault_is_nonblocking() -> bool {
     }
 }
 
-/// Advise Linux `MADV_HUGEPAGE` on `[address, address + bytes)` only when
-/// Linux THP `defrag` is non-blocking (`defer` or `never`) and THP is not
-/// disabled for this mapping kind.
+/// Reports whether Linux permits non-blocking `MADV_HUGEPAGE` for this mapping kind.
 ///
 /// For private anonymous mappings (`shared = false`), requires `enabled` in
 /// `{always, madvise}` and `defrag` in `{defer, never}`. For shared
@@ -995,24 +954,16 @@ pub fn thp_prefault_is_nonblocking() -> bool {
 /// the global `deny`/`force` overrides; if `shmem_enabled` is absent, only
 /// `defrag` gates advice, and on non-tmpfs filesystems `shmem_enabled=deny`
 /// conservatively skips advice too).
-///
-/// # Safety
-///
-/// When `address != 0` and `bytes > 0`, `[address, address + bytes)` must be a
-/// page-aligned mapping accessible to the calling process.
-pub unsafe fn advise_hugepage_if_nonblocking(address: usize, bytes: usize, shared: bool) {
+pub fn hugepage_advice_is_nonblocking(shared: bool) -> bool {
     #[cfg(target_os = "linux")]
     {
-        if address == 0 || bytes == 0 {
-            return;
-        }
         let defrag = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
             .map(|contents| parse_thp_defrag(&contents))
             .unwrap_or(ThpDefrag::Unknown);
         if !thp_defrag_nonblocking(defrag) {
-            return;
+            return false;
         }
-        let permit = if shared {
+        if shared {
             let shmem_denied =
                 std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
                     .map(|contents| is_thp_shmem_denied(&contents))
@@ -1023,14 +974,37 @@ pub unsafe fn advise_hugepage_if_nonblocking(address: usize, bytes: usize, share
                 .map(|contents| parse_thp_enabled(&contents))
                 .unwrap_or(ThpEnabled::Unknown);
             should_advise_hugepage_nonblocking(enabled, defrag)
-        };
-        if permit {
-            advise_range(address as *mut u8, bytes, libc::MADV_HUGEPAGE);
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (address, bytes, shared);
+        let _ = shared;
+        false
+    }
+}
+
+/// Request Linux transparent huge pages without reading the host policy.
+///
+/// # Safety
+///
+/// The range must be page-aligned and mapped in the calling process.
+pub unsafe fn advise_hugepage(address: usize, bytes: usize) {
+    #[cfg(target_os = "linux")]
+    advise_range(address as *mut u8, bytes, libc::MADV_HUGEPAGE);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (address, bytes);
+}
+
+/// Request huge pages for one mapping if [`hugepage_advice_is_nonblocking`] permits it.
+///
+/// # Safety
+///
+/// When `address != 0` and `bytes > 0`, the range must be page-aligned and mapped
+/// in the calling process.
+pub unsafe fn advise_hugepage_if_nonblocking(address: usize, bytes: usize, shared: bool) {
+    if address != 0 && bytes != 0 && hugepage_advice_is_nonblocking(shared) {
+        // SAFETY: The caller supplies a page-aligned mapping.
+        unsafe { advise_hugepage(address, bytes) };
     }
 }
 
@@ -1042,6 +1016,14 @@ pub unsafe fn unmap_host(address: usize, bytes: usize) {
     unsafe {
         libc::munmap(address as *mut _, bytes);
     }
+}
+
+fn statvfs_available_bytes(bavail: u64, frsize: u64, bsize: u64) -> Option<u64> {
+    let unit = if frsize != 0 { frsize } else { bsize };
+    if unit == 0 {
+        return None;
+    }
+    Some(bavail.saturating_mul(unit))
 }
 
 /// Free bytes on the filesystem holding `path`.
@@ -1061,7 +1043,17 @@ pub fn free_space(path: &Path) -> io::Result<u64> {
             io::Error::last_os_error()
         )));
     }
-    Ok(stats.f_bavail * stats.f_frsize)
+    statvfs_available_bytes(
+        stats.f_bavail as u64,
+        stats.f_frsize as u64,
+        stats.f_bsize as u64,
+    )
+    .ok_or_else(|| {
+        io::Error::other(format!(
+            "cannot inspect the filesystem of {}: statvfs reported zero block size",
+            path.display()
+        ))
+    })
 }
 
 /// Raise the process soft open-file limit (`RLIMIT_NOFILE`) toward `desired`,
@@ -3060,5 +3052,87 @@ VmFlags: rd wr mr mw me ac hg sd
         dirfd_unlink_dir(&dir, "sub").unwrap();
         dirfd_unlink_file(&dir, "c.txt").unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prefault_writable_range_handles_aligned_unaligned_and_tiny_ranges_without_oob() {
+        let ps = page_size().max(4096);
+        let mut backing = vec![0xA5u8; ps * 5 + 64];
+        // Find a true page-aligned interior offset independent of allocator placement.
+        let base_addr = backing.as_ptr() as usize;
+        let aligned_base = base_addr.next_multiple_of(ps) - base_addr;
+        assert_eq!((base_addr + aligned_base) % ps, 0);
+
+        // Empty slice is a no-op and leaves sentinels untouched.
+        unsafe {
+            prefault_writable_range(backing.as_mut_ptr().add(aligned_base), 0).unwrap();
+        }
+        assert!(backing.iter().all(|&b| b == 0xA5));
+
+        let cases = [
+            // Tiny single-page interior range (unaligned start, no interior pages).
+            (aligned_base + 16, 32usize),
+            // Tiny range straddling a page boundary (unaligned leading + trailing partial page).
+            (aligned_base + ps - 6, 12),
+            // Page-aligned start shorter than one page (trailing partial page only).
+            (aligned_base + ps, 24),
+            // Unaligned start and end spanning multiple interior pages + trailing partial page.
+            (aligned_base + 16, ps * 2 + 17),
+            // Exact page-aligned multi-page range.
+            (aligned_base + ps, ps * 2),
+        ];
+        for (offset, len) in cases {
+            backing.fill(0xA5);
+            let ptr = unsafe { backing.as_mut_ptr().add(offset) };
+            let start = ptr as usize;
+            let end = start + len;
+            let aligned_start = start.next_multiple_of(ps).min(end);
+            let aligned_end = (end / ps) * ps;
+            unsafe {
+                prefault_writable_range(ptr, len).unwrap();
+            }
+            if start < aligned_start {
+                assert_eq!(
+                    backing[offset], 0,
+                    "unaligned leading page for ({offset}, {len}) must be touched"
+                );
+            }
+            if aligned_end < end && aligned_end >= aligned_start {
+                let trailing_first = offset + (aligned_end - start);
+                assert_eq!(
+                    backing[trailing_first], 0,
+                    "first byte of trailing partial page for ({offset}, {len}) must be touched"
+                );
+            }
+            assert!(
+                backing[..offset].iter().all(|&b| b == 0xA5),
+                "bytes before ({offset}, {len}) were modified"
+            );
+            assert!(
+                backing[offset + len..].iter().all(|&b| b == 0xA5),
+                "bytes after ({offset}, {len}) were modified"
+            );
+        }
+    }
+
+    #[test]
+    fn statvfs_available_bytes_handles_fallback_zero_units_and_saturation() {
+        assert_eq!(statvfs_available_bytes(10, 4096, 8192), Some(40_960));
+        assert_eq!(statvfs_available_bytes(10, 0, 8192), Some(81_920));
+        assert_eq!(statvfs_available_bytes(10, 0, 0), None);
+        assert_eq!(statvfs_available_bytes(0, 4096, 4096), Some(0));
+        assert_eq!(
+            statvfs_available_bytes(u64::MAX, 4096, 4096),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn free_space_reports_bytes_for_existing_path_and_errors_on_invalid_paths() {
+        let dir = std::env::temp_dir();
+        assert!(free_space(&dir).unwrap() > 0);
+        assert!(free_space(Path::new("")).is_err());
+        let err = free_space(Path::new("/tmp/bad\0path")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

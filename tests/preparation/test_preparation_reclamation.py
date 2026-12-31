@@ -25,10 +25,10 @@ def test_retire_after_capture_collects_young_generation_and_is_idempotent(monkey
     bound.retire_after_capture()
     assert isinstance(bound.artifact, aot._CapturedForwardResources)
     assert bound.backend is backend
-    assert generations == [0]
+    assert generations == [1]
 
     bound.retire_after_capture()
-    assert generations == [0]
+    assert generations == [1]
 
 
 def test_capture_forwards_defers_full_reclamation_until_after_capture_loop(monkeypatch):
@@ -75,11 +75,11 @@ def test_capture_forwards_defers_full_reclamation_until_after_capture_loop(monke
     assert events == [
         ("phase_gc", 2),
         ("capture", "a"),
-        ("retire_gc", 0),
+        ("retire_gc", 1),
         ("capture", "b"),
-        ("retire_gc", 0),
+        ("retire_gc", 1),
         ("capture", "c"),
-        ("retire_gc", 0),
+        ("retire_gc", 1),
         ("phase_gc", 2),
     ]
 
@@ -326,6 +326,10 @@ def test_prepare_many_stream_releases_warmed_forwards_and_capture_materializes_o
 
     class Pool:
         workers = 2
+
+        @staticmethod
+        def plan_single_rank_batches(device, missing_items, **kwargs):
+            return [(list(missing_items), None, None)]
 
         def __init__(self, *args, **kwargs):
             pass

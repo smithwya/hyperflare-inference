@@ -37,37 +37,35 @@ impl RequestScheduler {
 
     /// Retire cache entries for mandatory execution resources and queue notices
     /// when tracking is enabled.
+    ///
+    /// Filters tail pages against `writable_page_id_end()`; snapshot-aliased
+    /// page-pressure paths route through `evict_for_pressure_cached`, which
+    /// additionally clamps `snapshot_pages` alias spans to `< writable_page_id_end()`.
     pub(super) fn evict(&mut self, target: EvictionTarget) -> EvictionReport {
-        let report = self.cache.evict(target);
+        let report = self
+            .cache
+            .evict_within_page_limit(target, self.writable_page_id_end() as u32);
         self.record_evictions(&report);
         report
     }
 
     pub(super) fn record_evictions(&mut self, report: &EvictionReport) {
+        // A child can itself be compacted later in this report. Resolve later
+        // compactions first so lineage and notices name the same descendant.
         let mut retired_heir = HashMap::new();
-        let mut offered = Vec::with_capacity(report.retired.len());
-        for retired in &report.retired {
+        for retired in report.retired.iter().rev() {
             self.pending_reoffers.remove(&retired.checkpoint);
-            offered.push(self.offered_publications.remove(&retired.checkpoint));
-            if let Some(heir) = retired.heir {
-                retired_heir.insert(retired.checkpoint, heir);
-            }
-        }
-        for (retired, was_offered) in report.retired.iter().zip(offered) {
             let mut inherited = self
                 .compacted_ancestors
                 .remove(&retired.checkpoint)
                 .unwrap_or_default();
-            if was_offered {
+            if self.offered_publications.remove(&retired.checkpoint) {
                 inherited.push(retired.key);
             }
-            if !inherited.is_empty()
-                && let Some(mut survivor) = retired.heir
-            {
-                while let Some(&next) = retired_heir.get(&survivor) {
-                    survivor = next;
-                }
-                if self.cache.checkpoint(survivor).is_ok() {
+            if let Some(heir) = retired.heir {
+                let survivor = retired_heir.get(&heir).copied().unwrap_or(heir);
+                retired_heir.insert(retired.checkpoint, survivor);
+                if !inherited.is_empty() && self.cache.checkpoint(survivor).is_ok() {
                     let entry = self.compacted_ancestors.entry(survivor).or_default();
                     entry.extend(inherited);
                     entry.sort_unstable_by(|a, b| b.consumed_tokens.cmp(&a.consumed_tokens));
@@ -83,18 +81,25 @@ impl RequestScheduler {
         }
         if self.track_evictions {
             for retired in &report.retired {
-                let mut heir = retired.heir;
+                let mut heir = retired_heir.get(&retired.checkpoint).copied();
                 while let Some(id) = heir {
                     if self.offered_publications.contains(&id) {
                         break;
                     }
-                    if self
+                    let Ok((ready, offloadable, child_count, key)) = self
                         .cache
                         .checkpoint(id)
-                        .is_ok_and(|node| node.ready() && node.child_count() > 1)
-                    {
+                        .map(|node| (node.ready(), node.offloadable(), node.child_count(), node.prefix()))
+                    else {
+                        heir = None;
+                        break;
+                    };
+                    if !offloadable {
+                        heir = None;
+                        break;
+                    }
+                    if ready && child_count > 1 {
                         self.record_publication(id);
-                        let key = self.cache.checkpoint(id).unwrap().prefix();
                         for child in &self.offered_publications {
                             if !self.publications.contains(child)
                                 && self
@@ -109,7 +114,10 @@ impl RequestScheduler {
                     heir = self.cache.single_child(id);
                 }
                 let heir = heir
-                    .filter(|heir| self.cache.checkpoint(*heir).is_ok_and(|node| node.ready()))
+                    .filter(|heir| {
+                        self.offered_publications.contains(heir)
+                            && self.cache.checkpoint(*heir).is_ok_and(|node| node.ready())
+                    })
                     .and_then(|heir| self.publication(heir));
                 // Bound queued notices when the store delays draining them.
                 if self.evictions.len() >= 2 * self.limits.snapshots as usize {
@@ -121,6 +129,35 @@ impl RequestScheduler {
                     heir,
                 });
             }
+        }
+    }
+
+    /// Partitions offered compaction lineage on `child` when `key` is split back
+    /// out as `ancestor`, moving shallower compacted ancestors onto `ancestor`
+    /// and removing `key` itself.
+    pub(super) fn partition_compacted_ancestors_on_split(
+        &mut self,
+        child: CheckpointId,
+        ancestor: CheckpointId,
+        key: PrefixKey,
+    ) {
+        let Some(keys) = self.compacted_ancestors.get_mut(&child) else {
+            return;
+        };
+        let mut moved = Vec::new();
+        keys.retain(|&candidate| {
+            if candidate.consumed_tokens < key.consumed_tokens {
+                moved.push(candidate);
+                false
+            } else {
+                candidate != key
+            }
+        });
+        if keys.is_empty() {
+            self.compacted_ancestors.remove(&child);
+        }
+        if !moved.is_empty() {
+            self.compacted_ancestors.insert(ancestor, moved);
         }
     }
 

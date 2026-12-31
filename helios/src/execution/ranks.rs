@@ -7,10 +7,11 @@
 //! Direct scheduler execution on one CUDA rank or a coordinated rank group.
 
 use super::{
-    ExecutionManifest, FrameCompletion, GraphExecutor, RankStream, SleepLevel, SleepOutcome,
-    TensorParallelExecutor, Upload, WakeOutcome,
+    CacheCapacityVmmGeometry, CacheResizeVmmOutcome, ExecutionManifest, FrameCompletion,
+    GraphExecutor, RankStream, SleepLevel, SleepOutcome, TensorParallelExecutor, Upload,
+    WakeOutcome,
 };
-use crate::{Result, Shutdown, cache::Fence, offload::PeerGraphLeases};
+use crate::{Error, Result, Shutdown, cache::Fence, offload::PeerGraphLeases};
 
 pub enum RankPeers {
     Processes(Vec<RankStream>),
@@ -168,6 +169,58 @@ impl RankExecutorInner {
         match self {
             Self::Local(_) | Self::Threaded(_) => Ok(None),
             Self::Parallel(executor) => executor.wake_peers(current_level, timeout).map(Some),
+        }
+    }
+
+    fn replay_wake_tuning(&mut self, timeout: std::time::Duration) -> Result<()> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(()),
+            Self::Parallel(executor) => executor.replay_wake_tuning(timeout),
+        }
+    }
+
+    fn query_peers_cache_capacity(&mut self) -> Result<Option<Vec<Option<CacheCapacityVmmGeometry>>>> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(None),
+            Self::Parallel(executor) => executor.query_peers_cache_capacity().map(Some),
+        }
+    }
+
+    fn align_peers_cache_capacity(&mut self, target_pages: u32) -> Result<Option<(u32, u64)>> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(None),
+            Self::Parallel(executor) => executor.align_peers_cache_capacity(target_pages).map(Some),
+        }
+    }
+
+    fn resize_kv_peers(
+        &mut self,
+        target_pages: u32,
+        previous_pages: u32,
+        timeout: std::time::Duration,
+    ) -> Result<Option<CacheResizeVmmOutcome>> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(None),
+            Self::Parallel(executor) => executor
+                .resize_kv_peers(target_pages, previous_pages, timeout)
+                .map(Some),
+        }
+    }
+
+    fn rollback_kv_peers(
+        &mut self,
+        previous_pages: u32,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(()),
+            Self::Parallel(executor) => executor.rollback_kv_peers(previous_pages, timeout),
+        }
+    }
+
+    fn poison_peer_state(&mut self, error: Error) {
+        if let Self::Parallel(executor) = self {
+            executor.poison_peer_state(error);
         }
     }
 
@@ -364,6 +417,56 @@ impl RankExecutor {
         matches!(self.inner, RankExecutorInner::Parallel(_))
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn coordinates_wake_tuning(&self) -> bool {
+        self.is_multi_host() && self.manifest().async_transfers.is_some()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn replay_wake_tuning(&mut self, timeout: std::time::Duration) -> Result<()> {
+        self.inner.replay_wake_tuning(timeout)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn query_peers_cache_capacity(
+        &mut self,
+    ) -> Result<Option<Vec<Option<CacheCapacityVmmGeometry>>>> {
+        self.inner.query_peers_cache_capacity()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn align_peers_cache_capacity(
+        &mut self,
+        target_pages: u32,
+    ) -> Result<Option<(u32, u64)>> {
+        self.inner.align_peers_cache_capacity(target_pages)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn resize_kv_peers(
+        &mut self,
+        target_pages: u32,
+        previous_pages: u32,
+        timeout: std::time::Duration,
+    ) -> Result<Option<CacheResizeVmmOutcome>> {
+        self.inner
+            .resize_kv_peers(target_pages, previous_pages, timeout)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn rollback_kv_peers(
+        &mut self,
+        previous_pages: u32,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        self.inner.rollback_kv_peers(previous_pages, timeout)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn poison_peer_state(&mut self, error: Error) {
+        self.inner.poison_peer_state(error);
+    }
+
     /// True when this executor supports copying KV pages between device VRAM and host-backed VMM tiers.
     #[cfg(feature = "server")]
     pub(crate) fn supports_kv_page_migration(&self) -> bool {
@@ -385,8 +488,7 @@ impl RankExecutor {
                 executor.start_kv_migration(pairs, priority, required_fence)
             }
             RankExecutorInner::Parallel(executor) => {
-                executor.migrate_kv_pages(pairs)?;
-                Ok(super::kv_migration::KvMigrationStart::Completed)
+                executor.start_kv_migration(pairs, priority, required_fence)
             }
         }
     }
@@ -412,7 +514,7 @@ impl RankExecutor {
                 Ok(outcome)
             }
             RankExecutorInner::Threaded(executor) => executor.poll_kv_migration(),
-            RankExecutorInner::Parallel(_) => Ok(None),
+            RankExecutorInner::Parallel(executor) => executor.poll_kv_migration(),
         }
     }
 

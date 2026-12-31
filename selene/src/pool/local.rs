@@ -20,6 +20,14 @@ impl Tiers {
 }
 
 impl HostStore for Tiers {
+    fn has_confirmed_host_copy(&self, key: PrefixKey) -> Option<bool> {
+        Some(
+            self.0
+                .as_ref()
+                .is_some_and(|tiers| tiers.has_confirmed_host_copy(key) == Some(true)),
+        )
+    }
+
     fn reused(&mut self, key: PrefixKey) {
         if let Some(tiers) = &mut self.0 {
             tiers.reused(key);
@@ -51,6 +59,14 @@ impl HostStore for Tiers {
         before: u64,
     ) -> Option<HostHit> {
         self.0.as_mut()?.lookup(history, resident, before)
+    }
+
+    fn lookup_row(
+        &mut self,
+        history: &dyn crate::History,
+        key: PrefixKey,
+    ) -> Option<HostHit> {
+        self.0.as_mut()?.lookup_row(history, key)
     }
 
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> crate::Result<StoreOutcome> {
@@ -141,16 +157,6 @@ impl crate::store::TierStore for Tiers {
         if let Some(tiers) = &mut self.0 {
             tiers.set_spill(enabled);
         }
-    }
-    fn set_pool_spill_policy(&mut self, policy: Option<crate::PoolSpillPolicy>) {
-        if let Some(tiers) = &mut self.0 {
-            tiers.set_pool_spill_policy(policy);
-        }
-    }
-    fn spill_eligible_pool(&self, key: PrefixKey) -> bool {
-        self.0
-            .as_ref()
-            .is_none_or(|tiers| tiers.spill_eligible_pool(key))
     }
     fn persisted_in_pool(&self, key: PrefixKey) -> bool {
         self.0

@@ -25,12 +25,92 @@ mod tagged_json;
 #[cfg(feature = "server")]
 pub(crate) mod tml;
 pub mod tagged;
+#[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
+mod xml_function;
 #[cfg(feature = "server")]
 mod xtml;
 #[cfg(feature = "server")]
 pub use pipeline::{OutputConfig, OutputPipeline};
 
 use crate::Result;
+
+#[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
+pub(crate) enum ToolLookup<'a> {
+    Found(&'a serde_json::Value),
+    Ambiguous,
+    NotFound,
+}
+
+/// Look up an emitted tool name against registered parser tool definitions,
+/// distinguishing ambiguous bare namespaced matches from missing tools.
+#[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
+pub(crate) fn lookup_tool_function<'a>(
+    tools: &'a [serde_json::Value],
+    emitted: &str,
+) -> ToolLookup<'a> {
+    if let Some(exact) = tools
+        .iter()
+        .filter_map(|tool| tool.get("function"))
+        .find(|function| function.get("name").and_then(serde_json::Value::as_str) == Some(emitted))
+    {
+        return ToolLookup::Found(exact);
+    }
+    let mut bare_matches = tools.iter().filter_map(|tool| {
+        let function = tool.get("function")?;
+        let ns = function.get("namespace")?.as_str()?;
+        let full = function.get("name")?.as_str()?;
+        let bare = full.strip_prefix(ns)?.strip_prefix("__")?;
+        (bare == emitted).then_some(function)
+    });
+    let Some(first) = bare_matches.next() else {
+        return ToolLookup::NotFound;
+    };
+    if bare_matches.next().is_some() {
+        ToolLookup::Ambiguous
+    } else {
+        ToolLookup::Found(first)
+    }
+}
+
+/// Resolve an emitted tool name against registered parser tool definitions.
+///
+/// Exact `function.name` matches always win. Otherwise, if exactly one
+/// registered tool carries declared `function.namespace` metadata whose
+/// `namespace__bare` name ends in `emitted`, resolve to that unique tool.
+/// Ambiguous, un-namespaced, or unknown bare names return `None`.
+#[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
+pub(crate) fn resolve_tool_function<'a>(
+    tools: &'a [serde_json::Value],
+    emitted: &str,
+) -> Option<&'a serde_json::Value> {
+    match lookup_tool_function(tools, emitted) {
+        ToolLookup::Found(function) => Some(function),
+        ToolLookup::Ambiguous | ToolLookup::NotFound => None,
+    }
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn resolve_tool_name<'a>(
+    tools: &'a [serde_json::Value],
+    emitted: &str,
+) -> Option<&'a str> {
+    resolve_tool_function(tools, emitted)?
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+}
+
+#[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
+pub(crate) fn resolve_tool<'a>(
+    tools: &'a [serde_json::Value],
+    emitted: &'a str,
+) -> (&'a str, Option<&'a serde_json::Value>) {
+    let function = resolve_tool_function(tools, emitted);
+    let name = function
+        .and_then(|f| f.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(emitted);
+    (name, function)
+}
 
 /// Presented token IDs and stable decoded deltas are independent ordered
 /// inputs. A token may produce no text or complete UTF-8 bytes emitted by

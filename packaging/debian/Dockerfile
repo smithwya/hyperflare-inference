@@ -17,6 +17,7 @@ ENV PATH=/usr/local/cargo/bin:$PATH
 WORKDIR /src
 COPY flare/ flare/
 COPY flare-cli/ flare-cli/
+COPY flare-code/ flare-code/
 COPY helios/ helios/
 COPY eos/ eos/
 COPY selene/ selene/
@@ -32,7 +33,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,id=flare-deb-noble-${TARGETARCH},target=/src/flare-cli/target \
     rustup component add rust-docs \
-    && cargo build --locked --release --jobs 8 --manifest-path flare-cli/Cargo.toml --bin flare \
+    && cargo build --locked --profile dist --jobs 8 --manifest-path flare-cli/Cargo.toml --bin flare \
     && packaging/debian/package.sh
 
 FROM scratch AS artifact
