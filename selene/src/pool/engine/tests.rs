@@ -383,6 +383,8 @@ pub(super) fn part(
         slot: row.then_some(StateSlotId(9)),
         pages: dest.iter().map(|p| PageId(*p)).collect(),
         candidate,
+        consume_ephemeral: false,
+        direct_history: None,
     }
 }
 
@@ -1860,6 +1862,8 @@ pub(super) fn host_put(parent: Option<PrefixKey>) -> crate::pool::PutRequest {
             page_bytes: PAGE as usize,
             row_bytes: ROW as usize,
         })),
+        handoff_lease_ms: 0,
+        ephemeral: false,
     }
 }
 
@@ -2159,7 +2163,9 @@ fn put_accept_below_homogeneous_suffix_boundary_cancels_as_permanent_refusal() {
     let mut rig = Rig::new();
     rig.open();
     let mut req = host_put(None);
-    let crate::pool::PutSource::Host(inner) = req.source;
+    let crate::pool::PutSource::Host(inner) = req.source else {
+        panic!("expected PutSource::Host");
+    };
     req.source = crate::pool::PutSource::Host(Box::new(SuffixOnlyBytes {
         inner,
         min_first: 2,
@@ -2773,6 +2779,7 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
         row_bytes: 4096,
         keys: vec![k_put],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     engine.start_put(
         now,
@@ -2791,6 +2798,8 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(PinPutBytes(put_pin))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
     // Engine must hold PutBegin until rank 1 replies to Msg::PackedQuery.
@@ -2972,6 +2981,7 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
         row_bytes: 4096,
         keys: vec![k_put],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     engine.start_put(
         now,
@@ -2990,6 +3000,8 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
             row: false,
             packed: None,
             source: PutSource::Host(Box::new(PinPutBytes(rowless_pin))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
     assert!(engine.take_out().is_empty());
@@ -3081,6 +3093,7 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
         row_bytes: 4096,
         keys: vec![k_exp],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     engine.on_host_pinned(ExportId(77), Box::new(exp_pin));
     assert!(engine.take_out().is_empty());
@@ -3477,6 +3490,7 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
         row_bytes: 4096,
         keys: vec![k],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
 
     // 1. Cancel Put while waiting for rank 1's PackedReply.
@@ -3498,6 +3512,8 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(PinPutBytes(make_pin(), 0))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
     assert!(matches!(wait_msg(&mut link1), Msg::PackedQuery { .. }));
@@ -3585,6 +3601,8 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
             row: false,
             packed: None,
             source: PutSource::Host(Box::new(PinPutBytes(make_pin(), 0))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
     let Msg::PackedQuery {
@@ -3665,6 +3683,7 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
         row_bytes: 4096,
         keys: vec![k_raw],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     let _ = engine.handle(
         now,
@@ -3784,6 +3803,7 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
         row_bytes: 4096,
         keys: vec![k_child],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     let put_suffix = 406;
     engine.start_put(
@@ -3803,6 +3823,8 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
             row: false,
             packed: None,
             source: PutSource::Host(Box::new(PinPutBytes(child_pin, 2))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
     let Msg::PackedQuery {
@@ -4187,6 +4209,7 @@ fn concurrent_puts_preserve_put_begin_order_across_async_packed_gather() {
             row_bytes: 4096,
             keys: vec![k],
             releases: crate::pool::Releases::default(),
+            packed_reader: Default::default(),
         };
         PutRequest {
             key: k,
@@ -4202,6 +4225,8 @@ fn concurrent_puts_preserve_put_begin_order_across_async_packed_gather() {
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(TestPinPutBytes(pin, 0))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }
     };
 
@@ -4386,6 +4411,7 @@ fn rank0_mixed_raw_local_packed_peer_uses_meta_worker_and_discards_cancelled_rep
         row_bytes: 4096,
         keys: vec![k],
         releases: releases.clone(),
+        packed_reader: Default::default(),
     };
     engine.start_put(
         now,
@@ -4404,6 +4430,8 @@ fn rank0_mixed_raw_local_packed_peer_uses_meta_worker_and_discards_cancelled_rep
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(TestPinPutBytes(pin, 0))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
 
@@ -4627,6 +4655,7 @@ fn multi_record_packed_put_falls_back_to_longest_fitting_child_suffix_on_limit()
         row_bytes: 4096,
         keys: vec![kp, kc],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     engine.start_put(
         now,
@@ -4645,6 +4674,8 @@ fn multi_record_packed_put_falls_back_to_longest_fitting_child_suffix_on_limit()
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(TestPinPutBytes(pin, 0))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
 
@@ -4721,4 +4752,765 @@ fn multi_record_packed_put_falls_back_to_longest_fitting_child_suffix_on_limit()
 
     drop(engine);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn direct_gpu_put_copies_only_unheld_tail_pages_with_exact_checksums() {
+    use super::super::{PutRequest, PutSource, codec};
+    let mut rig = Rig::new();
+    rig.open();
+    let p2_bytes = vec![0x22u8; PAGE as usize];
+    let p3_bytes = vec![0x33u8; PAGE as usize];
+    let row_bytes = vec![0x77u8; ROW as usize];
+    {
+        let mut c = rig.copier.lock().unwrap();
+        c.gpu_pages.insert(0, vec![0xAA; PAGE as usize]);
+        c.gpu_pages.insert(1, vec![0xBB; PAGE as usize]);
+        c.gpu_pages.insert(2, p2_bytes.clone());
+        c.gpu_pages.insert(3, p3_bytes.clone());
+        c.gpu_rows.insert(7, row_bytes.clone());
+    }
+    let parent = key(2 * 64, 1);
+    let child = key(4 * 64, 2);
+    rig.engine.start_put(
+        rig.now,
+        11,
+        PutRequest {
+            key: child,
+            parent: Some(parent),
+            ancestor_keys: vec![parent],
+            bucket: [4; 16],
+            chain_pages: 4,
+            tail_pages: 2,
+            capture_role: crate::CaptureRole::Endpoint,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            source: PutSource::Gpu {
+                pages: vec![PageId(0), PageId(1), PageId(2), PageId(3)],
+                slot: StateSlotId(7),
+            },
+            handoff_lease_ms: 0,
+            ephemeral: false,
+        },
+    );
+    // PutBegin goes out with ancestor_keys BEFORE any GPU D2H job is submitted.
+    assert!(rig.copier.lock().unwrap().submitted.is_empty());
+    let begins = pick!(rig.engine.take_out(), PutBegin);
+    assert_eq!(begins.len(), 1);
+    assert_eq!(begins[0].ancestor_keys.len(), 1);
+
+    // Manager already holds `parent` (pages 0..2), so it accepts at first_page = 2.
+    let header = crate::record::Header::new(
+        &rig.engine.st.scope.record_geometry(),
+        [1; 32],
+        [2; 16],
+        child,
+        Some(parent),
+        [4; 16],
+        2,
+        std::time::SystemTime::now(),
+    )
+    .unwrap();
+    rig.send(In::PutAccept(wire::PutAccept {
+        put_id: 11,
+        first_page: 2,
+        has_parent: true,
+        parent: Some(codec::key_to(parent)),
+        record_bytes: header.length_with_row(),
+        capture_role: crate::CaptureRole::Endpoint as i32,
+        ..Default::default()
+    }));
+    rig.send(In::PutGrant(wire::PutGrant {
+        put_id: 11,
+        window: Some(wire::WindowSpec {
+            index: 0,
+            region: wire::Region::Arena as i32,
+            offset: 4096,
+            length: 2 * PAGE + ROW,
+            record: 0,
+            first_page: 0,
+            page_count: 2,
+            row: true,
+            packed: None,
+        }),
+    }));
+    rig.engine.pump(rig.now);
+
+    // Copier MUST copy ONLY pages 2 and 3 + row slot 7 (never pages 0 or 1).
+    {
+        let mut c = rig.copier.lock().unwrap();
+        assert_eq!(c.submitted.len(), 1);
+        let copied_pages: Vec<PageId> = c.submitted[0].pages.iter().map(|(p, _)| *p).collect();
+        assert_eq!(copied_pages, vec![PageId(2), PageId(3)]);
+        assert_eq!(c.submitted[0].row.as_ref().unwrap().0, StateSlotId(7));
+        c.complete_all();
+    }
+    rig.engine.pump(rig.now);
+
+    let out = rig.engine.take_out();
+    let filled = pick!(out.clone(), PutFilled);
+    assert_eq!(filled.len(), 1);
+    assert_eq!(
+        filled[0].page_xxh3,
+        vec![
+            crate::record::checksum(&p2_bytes),
+            crate::record::checksum(&p3_bytes),
+        ]
+    );
+    assert!(filled[0].has_row);
+    assert_eq!(filled[0].row_xxh3, crate::record::checksum(&row_bytes));
+    let commits = pick!(out, PutCommit);
+    assert_eq!(commits.len(), 1);
+
+    rig.send(In::Stored(wire::Stored {
+        put_id: 11,
+        bytes: header.length_with_row(),
+    }));
+    rig.engine.pump(rig.now);
+    let mut events = Vec::new();
+    rig.shared.drain_events(&mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [PoolEvent::Put {
+            id: 11,
+            outcome: super::super::PutOutcome::Stored {
+                pages: 2,
+                linked: Some(p),
+                ..
+            },
+        }] if *p == parent
+    ));
+}
+
+#[test]
+fn engine_drop_joins_in_flight_host_fill_before_unmapping_regions() {
+    use std::sync::{Weak, mpsc};
+
+    let mut rig = Rig::new();
+    let regions = Arc::new(Regions {
+        arena: Region::heap(4096),
+        staging: Region::heap(4096),
+    });
+    let weak: Weak<Regions> = Arc::downgrade(&regions);
+    let base = regions.staging.address(0, 4096).unwrap();
+    rig.engine.draining.push(regions);
+    assert!(weak.upgrade().is_some());
+
+    let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+    let (gate_tx, gate_rx) = mpsc::sync_channel::<()>(1);
+    let (alive_tx, alive_rx) = mpsc::sync_channel::<bool>(1);
+    let weak_in_job = Weak::clone(&weak);
+
+    assert!(rig.engine.submit_fill(super::hostfill::FillJob {
+        owner: super::hostfill::FillOwner::Put(1),
+        window: 0,
+        work: Box::new(move || {
+            started_tx.send(()).unwrap();
+            let _ = gate_rx.recv();
+            let still_mapped = weak_in_job.upgrade().is_some();
+            if still_mapped {
+                // SAFETY: `regions` is still alive because Engine drops `filler` before `draining`.
+                unsafe {
+                    std::ptr::write_bytes(base as *mut u8, 0x5A, 4096);
+                }
+            }
+            alive_tx.send(still_mapped).unwrap();
+            Ok(super::super::exporter::Checksums {
+                pages: Vec::new(),
+                row: None,
+            })
+        }),
+    }));
+
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fill worker must start");
+
+    let engine = rig.engine;
+    let (drop_done_tx, drop_done_rx) = mpsc::sync_channel::<()>(1);
+    let dropper = std::thread::spawn(move || {
+        drop(engine);
+        drop_done_tx.send(()).unwrap();
+    });
+
+    // While the fill is gated, Engine::drop must remain blocked in filler.join() and
+    // the regions mapping must still be alive.
+    assert!(matches!(
+        drop_done_rx.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(
+        weak.upgrade().is_some(),
+        "regions mapping dropped before host fill worker joined"
+    );
+
+    gate_tx.send(()).unwrap();
+    assert!(
+        alive_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fill job must report mapping liveness"),
+        "regions mapping must remain mapped until the fill job finishes"
+    );
+    drop_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Engine::drop must complete once fill finishes");
+    dropper.join().unwrap();
+    assert!(
+        weak.upgrade().is_none(),
+        "regions mapping must be released once Engine finishes dropping"
+    );
+}
+
+#[test]
+fn quarantined_engine_drop_exits_while_host_fill_is_still_gated() {
+    use std::sync::{Weak, mpsc};
+
+    let mut rig = Rig::new();
+    let regions = Arc::new(Regions {
+        arena: Region::heap(4096),
+        staging: Region::heap(4096),
+    });
+    let weak: Weak<Regions> = Arc::downgrade(&regions);
+    let base = regions.staging.address(0, 4096).unwrap();
+    rig.engine.draining.push(regions);
+
+    let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+    let (gate_tx, gate_rx) = mpsc::sync_channel::<()>(1);
+    let (done_tx, done_rx) = mpsc::sync_channel::<bool>(1);
+    let weak_in_job = Weak::clone(&weak);
+
+    assert!(rig.engine.submit_fill(super::hostfill::FillJob {
+        owner: super::hostfill::FillOwner::Put(2),
+        window: 0,
+        work: Box::new(move || {
+            started_tx.send(()).unwrap();
+            let _ = gate_rx.recv();
+            let still_mapped = weak_in_job.upgrade().is_some();
+            if still_mapped {
+                // SAFETY: `quarantine()` retained `regions` via `std::mem::forget`.
+                unsafe {
+                    std::ptr::write_bytes(base as *mut u8, 0x3C, 4096);
+                }
+            }
+            done_tx.send(still_mapped).unwrap();
+            Ok(super::super::exporter::Checksums {
+                pages: Vec::new(),
+                row: None,
+            })
+        }),
+    }));
+
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fill worker must start");
+
+    // Quarantining and dropping the engine must return promptly without waiting on the gated fill.
+    let mut engine = rig.engine;
+    let (drop_tx, drop_rx) = mpsc::sync_channel::<bool>(1);
+    let dropper = std::thread::spawn(move || {
+        engine.quarantine();
+        let quarantined = engine.quarantined();
+        drop(engine);
+        drop_tx.send(quarantined).unwrap();
+    });
+    let quarantined = drop_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("quarantine + Engine::drop must not hang on a gated host fill");
+    assert!(quarantined);
+    dropper.join().unwrap();
+    assert!(
+        weak.upgrade().is_some(),
+        "quarantined mapping must stay retained for the abandoned fill thread"
+    );
+
+    gate_tx.send(()).unwrap();
+    assert!(
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("abandoned fill should finish once gate releases"),
+        "abandoned fill must still observe retained mapping"
+    );
+}
+
+#[test]
+fn multi_host_direct_gpu_put_opens_sliced_peers_and_handles_both_completion_orders() {
+    use super::super::{
+        rank::{Incoming, Msg, memory_links},
+        shared::{PutOutcome, PutRequest, PutSource},
+        slice::SliceLayout,
+    };
+    use super::ranks::{Identity as RankIdentity, Ranks};
+
+    let single_geo = vec![geometry(64, &[("k", 4096), ("v", 4096)], 4096)];
+    let world_geo = vec![single_geo[0].clone(), single_geo[0].clone()];
+    let world_scope = Scope::new(
+        [1; 32],
+        crate::geometry::fingerprint(&world_geo),
+        &world_geo,
+    )
+    .unwrap();
+    let world_page = world_scope.geometry.page_record_bytes;
+    let world_row = world_scope.geometry.row_record_bytes;
+    assert_eq!((world_page, world_row), (2 * PAGE, 2 * ROW));
+
+    let (link0, mut link1) = memory_links();
+    let slice_layout = Arc::new(SliceLayout::new(&world_scope.geometry).unwrap());
+    let mut ranks = Ranks::new(
+        vec![link0],
+        slice_layout.clone(),
+        RankIdentity {
+            secret: [9; 32],
+            nonce: [2; 16],
+            fingerprint: world_scope.layout_fingerprint,
+            gpus: vec![[5; 16], [6; 16]],
+        },
+    )
+    .unwrap();
+    ranks.bind([7; 16]);
+
+    let mut copier = FakeCopier::new();
+    let r0_p11 = vec![0x11u8; PAGE as usize];
+    let r0_p12 = vec![0x22u8; PAGE as usize];
+    let r0_row = vec![0x33u8; ROW as usize];
+    copier.gpu_pages.insert(11, r0_p11.clone());
+    copier.gpu_pages.insert(12, r0_p12.clone());
+    copier.gpu_rows.insert(5, r0_row.clone());
+    let copier = Arc::new(Mutex::new(copier));
+
+    let wake = Arc::new(Notify::new());
+    let shared = Shared::new(wake.clone());
+    let announce = Announcer::new(wake);
+    let st = Arc::new(Settings {
+        pool_name: Some("mp-gpu-put-test".into()),
+        instance_id: [7; 16],
+        nonce: [2; 16],
+        gpu_uuids: vec![[5; 16], [6; 16]],
+        scope: world_scope.clone(),
+        scope_id: [3; 32],
+        export_slots: 2,
+        claim_slots: 2,
+        context: 0,
+        rank_secret: Some([9; 32]),
+    });
+    let mut engine = Engine::new(
+        st,
+        shared.clone(),
+        announce,
+        copier.clone(),
+        Arc::new(NoRegistrar),
+    );
+    engine.set_ranks(ranks);
+    let regions = Arc::new(Regions {
+        arena: Region::heap(1 << 20),
+        staging: Region::heap(1 << 20),
+    });
+    let now = Instant::now();
+
+    let wait_msg = |end: &mut super::super::rank::RankLink| -> Msg {
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            end.poll_rank(&mut got);
+            if let Some(Incoming::Message(m)) = got.into_iter().next() {
+                return m;
+            }
+            got = Vec::new();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for rank message");
+    };
+    assert!(matches!(wait_msg(&mut link1), Msg::Hello { .. }));
+    assert!(link1.send_rank(Msg::AgentHello {
+        rank: 1,
+        world: 2,
+        agent_nonce: vec![8; 16],
+        layout: world_scope.layout_fingerprint.to_vec(),
+        gpu_uuid: vec![6; 16],
+    }));
+    for _ in 0..50 {
+        engine.pump(now);
+        let mut got = Vec::new();
+        link1.poll_rank(&mut got);
+        if got
+            .iter()
+            .any(|m| matches!(m, Incoming::Message(Msg::Bind { .. })))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(link1.send_rank(Msg::Attached {
+        manager_incarnation: MANAGER,
+        generation: 1,
+        mode: wire::RankMode::RankShared as i32,
+    }));
+    for _ in 0..50 {
+        engine.pump(now);
+        if engine.ranks.as_ref().unwrap().attached(MANAGER) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(engine.ranks.as_ref().unwrap().attached(MANAGER));
+
+    let opened = wire::SessionOpened {
+        codec: None,
+        status: wire::OpenStatus::OpenOk as i32,
+        session_incarnation: SESSION,
+        scope_id: vec![3; 32],
+        export_slots: 2,
+        readiness: Some(wire::ReadinessInfo {
+            state: wire::ReadinessState::Ready as i32,
+        }),
+    };
+    engine.session_opened(
+        MANAGER,
+        &opened,
+        super::super::limits::wire_defaults(),
+        Some(regions.clone()),
+    );
+    for _ in 0..8 {
+        engine.pump(now);
+    }
+    let _ = engine.take_out();
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::ResyncAck(wire::ResyncAck {})),
+        },
+    );
+    let _ = engine.take_out();
+    let mut init_events = Vec::new();
+    shared.drain_events(&mut init_events);
+
+    // 1. Packed direct GPU puts are still rejected on multi-host engines.
+    let k_bad = key(192, 1);
+    engine.command(
+        now,
+        Command::Put {
+            id: 1,
+            request: PutRequest {
+                ancestor_keys: Vec::new(),
+                key: k_bad,
+                parent: None,
+                bucket: [0; 16],
+                chain_pages: 3,
+                tail_pages: 3,
+                capture_role: Default::default(),
+                child_paths: 0,
+                descendant_row: false,
+                next_child: None,
+                row: true,
+                packed: Some(wire::PackedOffer {
+                    first_page: 0,
+                    units: Vec::new(),
+                }),
+                source: PutSource::Gpu {
+                    pages: vec![PageId(10), PageId(11), PageId(12)],
+                    slot: StateSlotId(5),
+                },
+                handoff_lease_ms: 0,
+                ephemeral: false,
+            },
+        },
+    );
+    let mut bad_events = Vec::new();
+    shared.drain_events(&mut bad_events);
+    assert!(
+        matches!(
+            bad_events.as_slice(),
+            [PoolEvent::Put {
+                id: 1,
+                outcome: PutOutcome::Failed(err),
+            }] if err.to_string().contains("packed offers")
+        ),
+        "unexpected bad_events: {bad_events:?}, status={:?}",
+        shared.status(),
+    );
+
+    // 2. Uncompressed multi-host direct GPU put with suffix (first_page = 1, 2 pages + row).
+    let k_parent = key(64, 1);
+    let k_child = key(192, 2);
+    engine.command(
+        now,
+        Command::Put {
+            id: 2,
+            request: PutRequest {
+                ancestor_keys: vec![k_parent],
+                key: k_child,
+                parent: Some(k_parent),
+                bucket: [0xaa; 16],
+                chain_pages: 3,
+                tail_pages: 2,
+                capture_role: Default::default(),
+                child_paths: 0,
+                descendant_row: false,
+                next_child: None,
+                row: true,
+                packed: None,
+                source: PutSource::Gpu {
+                    pages: vec![PageId(10), PageId(11), PageId(12)],
+                    slot: StateSlotId(5),
+                },
+                handoff_lease_ms: 0,
+                ephemeral: false,
+            },
+        },
+    );
+    let out = engine.take_out();
+    assert!(out.iter().any(|m| matches!(m.m, Some(Out::PutBegin(_)))));
+
+    let header = crate::record::Header::new(
+        &world_scope.record_geometry(),
+        world_scope.model_identity,
+        world_scope.layout_fingerprint,
+        k_child,
+        Some(k_parent),
+        [0xaa; 16],
+        2,
+        std::time::SystemTime::now(),
+    )
+    .unwrap();
+    let rec_bytes = header.length(true);
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::PutAccept(wire::PutAccept {
+                put_id: 2,
+                first_page: 1,
+                has_parent: true,
+                parent: Some(super::super::codec::key_to(k_parent)),
+                record_bytes: rec_bytes,
+                channel: None,
+                ..Default::default()
+            })),
+        },
+    );
+
+    // Peer rank 1 receives Msg::Open with host=false, sliced pages [11, 12], slot 5, chain_first 0.
+    let peer_xfer = match wait_msg(&mut link1) {
+        Msg::Open(open) => {
+            assert!(open.out);
+            assert!(!open.host);
+            assert_eq!(open.kind, wire::rank_fence::Kind::Put as i32);
+            assert_eq!(open.fence_id, 2);
+            assert_eq!(open.pages, vec![11, 12]);
+            assert!(open.has_slot);
+            assert_eq!(open.slot, 5);
+            assert_eq!(open.chain_first, 0);
+            assert_eq!(open.records.len(), 1);
+            assert_eq!(open.records[0].first_page, 0);
+            assert_eq!(open.records[0].pages, 2);
+            assert!(open.records[0].row);
+            open.xfer
+        }
+        other => panic!("expected Msg::Open for peer rank 1, got {other:?}"),
+    };
+
+    // Window 0 (page 0): rank 0 finishes GPU job FIRST, peer finishes WindowDone SECOND.
+    let w0_off = 0u64;
+    let w0_len = world_page;
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::PutGrant(wire::PutGrant {
+                put_id: 2,
+                window: Some(wire::WindowSpec {
+                    packed: None,
+                    index: 0,
+                    region: wire::Region::Staging as i32,
+                    offset: w0_off,
+                    length: w0_len,
+                    record: 0,
+                    first_page: 0,
+                    page_count: 1,
+                    row: false,
+                }),
+            })),
+        },
+    );
+    assert!(matches!(wait_msg(&mut link1), Msg::Window(w) if w.xfer == peer_xfer));
+    engine.pump(now);
+    copier.lock().unwrap().complete_all();
+    engine.pump(now);
+    // Peer has not reported WindowDone yet -> no PutFilled must be emitted yet.
+    assert!(
+        !engine
+            .take_out()
+            .iter()
+            .any(|m| matches!(m.m, Some(Out::PutFilled(_))))
+    );
+
+    let r1_p11_sum = 0x1111_2222_3333_4444u64;
+    assert!(link1.send_rank(Msg::WindowDone {
+        xfer: peer_xfer,
+        index: 0,
+        ok: true,
+        error: String::new(),
+        sums: Some(crate::shared::SliceSums {
+            pages: vec![r1_p11_sum],
+            row: None,
+        }),
+        excluded_wait: Duration::ZERO,
+    }));
+    let mut filled0 = None;
+    for _ in 0..50 {
+        engine.pump(now);
+        for msg in engine.take_out() {
+            if let Some(Out::PutFilled(f)) = msg.m {
+                filled0 = Some(f);
+            }
+        }
+        if filled0.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let filled0 = filled0.expect("PutFilled for window 0 after peer WindowDone");
+    assert_eq!(filled0.index, 0);
+    assert_eq!(filled0.rank_sums.len(), 2);
+    let r0_w0 = filled0.rank_sums.iter().find(|s| s.rank == 0).unwrap();
+    assert_eq!(r0_w0.page_xxh3, vec![checksum(&r0_p11)]);
+    assert!(!r0_w0.has_row);
+    let r1_w0 = filled0.rank_sums.iter().find(|s| s.rank == 1).unwrap();
+    assert_eq!(r1_w0.page_xxh3, vec![r1_p11_sum]);
+    assert!(!r1_w0.has_row);
+
+    // Window 1 (page 1 + row): peer finishes WindowDone FIRST, rank 0 finishes GPU job SECOND.
+    let w1_off = world_page;
+    let w1_len = world_page + world_row;
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::PutGrant(wire::PutGrant {
+                put_id: 2,
+                window: Some(wire::WindowSpec {
+                    packed: None,
+                    index: 1,
+                    region: wire::Region::Staging as i32,
+                    offset: w1_off,
+                    length: w1_len,
+                    record: 0,
+                    first_page: 1,
+                    page_count: 1,
+                    row: true,
+                }),
+            })),
+        },
+    );
+    assert!(matches!(wait_msg(&mut link1), Msg::Window(w) if w.xfer == peer_xfer));
+    engine.pump(now); // Submits rank 0's GPU job into FakeCopier without completing it yet.
+    assert_eq!(copier.lock().unwrap().queued(), 1);
+
+    let r1_p12_sum = 0x5555_6666_7777_8888u64;
+    let r1_row_sum = 0x9999_aaaa_bbbb_ccccu64;
+    assert!(link1.send_rank(Msg::WindowDone {
+        xfer: peer_xfer,
+        index: 1,
+        ok: true,
+        error: String::new(),
+        sums: Some(crate::shared::SliceSums {
+            pages: vec![r1_p12_sum],
+            row: Some(r1_row_sum),
+        }),
+        excluded_wait: Duration::ZERO,
+    }));
+    for _ in 0..10 {
+        engine.pump(now);
+        assert!(
+            !engine
+                .take_out()
+                .iter()
+                .any(|m| matches!(m.m, Some(Out::PutFilled(_)))),
+            "PutFilled for window 1 must not be emitted while rank 0 GPU job is still in flight"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    copier.lock().unwrap().complete_all();
+    engine.pump(now);
+    let out1 = engine.take_out();
+    let filled1 = out1
+        .iter()
+        .find_map(|m| match &m.m {
+            Some(Out::PutFilled(f)) if f.index == 1 => Some(f.clone()),
+            _ => None,
+        })
+        .expect("PutFilled for window 1 after rank 0 GPU job completes");
+    assert_eq!(filled1.rank_sums.len(), 2);
+    let r0_w1 = filled1.rank_sums.iter().find(|s| s.rank == 0).unwrap();
+    assert_eq!(r0_w1.page_xxh3, vec![checksum(&r0_p12)]);
+    assert!(r0_w1.has_row);
+    assert_eq!(r0_w1.row_xxh3, checksum(&r0_row));
+    let r1_w1 = filled1.rank_sums.iter().find(|s| s.rank == 1).unwrap();
+    assert_eq!(r1_w1.page_xxh3, vec![r1_p12_sum]);
+    assert!(r1_w1.has_row);
+    assert_eq!(r1_w1.row_xxh3, r1_row_sum);
+    assert!(out1.iter().any(|m| matches!(m.m, Some(Out::PutCommit(_)))));
+
+    // Stored arrives: rank 0 must wait for peer Msg::Done before emitting PoolEvent::Put.
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::Stored(wire::Stored {
+                put_id: 2,
+                bytes: rec_bytes,
+            })),
+        },
+    );
+    let mut premature = Vec::new();
+    shared.drain_events(&mut premature);
+    assert!(premature.is_empty());
+    assert!(link1.send_rank(Msg::Done {
+        xfer: peer_xfer,
+        ok: true,
+        error: String::new(),
+        quarantined: false,
+        excluded_wait: Duration::ZERO,
+    }));
+    let mut stored_ev = None;
+    for _ in 0..50 {
+        engine.pump(now);
+        let mut drained = Vec::new();
+        shared.drain_events(&mut drained);
+        for ev in drained {
+            if let PoolEvent::Put { id: 2, outcome } = ev {
+                stored_ev = Some(outcome);
+            }
+        }
+        if stored_ev.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(
+        stored_ev,
+        Some(PutOutcome::Stored {
+            bytes,
+            pages: 2,
+            linked: Some(parent),
+        }) if bytes == rec_bytes && parent == k_parent
+    ));
 }

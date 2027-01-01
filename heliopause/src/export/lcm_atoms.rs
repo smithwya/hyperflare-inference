@@ -1242,6 +1242,12 @@ fn engram_semantics_compatible(
     Ok(())
 }
 
+/// Frontend syntax contract of one deployment body, when it declares a model contract.
+fn frontend_contract(body: &pwire::DeploymentBody) -> Option<&runtime::FrontendContract> {
+    let contract = body.contract.as_ref()?;
+    contract.model_contract.as_ref()?.frontend.as_ref()
+}
+
 #[allow(deprecated)]
 fn deployment_preparation_compatible(
     a: &pwire::DeploymentBody,
@@ -1511,8 +1517,10 @@ fn rewrite_rank_body(
     if atoms.is_empty() {
         return Ok(body);
     }
-    body.prepared_weights = None;
-    body.compressed_prepared_weights = None;
+    // Preserve `prepared_weights` / `compressed_prepared_weights` across LCM atom
+    // rewriting: allocation indices, offsets, shapes, strides, and reconstructed
+    // bytes are unchanged, so `PreparedWeightImporter` can read back every view
+    // directly from the rewritten plain and strided initializers.
 
     // Build per-atom matchers so every sidecar record binds 1-to-1 against an
     // authenticated initializer or strided initializer in `rank`.
@@ -1900,6 +1908,11 @@ fn assemble_lcm_deployments_with_options(
                 canonical_deployment.body.engram.as_ref(),
                 deployment.body.engram.as_ref(),
             )?;
+            // Prompt rendering and request-option declarations are shared by every rank, so
+            // they are equal even though the graph contracts differ per tensor-parallel width.
+            if frontend_contract(&canonical_deployment.body) != frontend_contract(&deployment.body) {
+                return Err(invalid("source deployments disagree on frontend syntax"));
+            }
         }
     }
 
@@ -2969,6 +2982,31 @@ mod tests {
         state_bytes: &[u8],
         cluster: Option<runtime::Cluster>,
     ) {
+        publish_synthetic_lcm_core_with_options(
+            dir,
+            atom_dir,
+            publisher,
+            deployment_id,
+            rank_buffers,
+            rank_atoms,
+            state_bytes,
+            cluster,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_synthetic_lcm_core_with_options(
+        dir: &Path,
+        atom_dir: &Path,
+        publisher: &ExportPublisher,
+        deployment_id: &str,
+        rank_buffers: &[Vec<u8>],
+        rank_atoms: &[Vec<LcmAtomRecord>],
+        state_bytes: &[u8],
+        cluster: Option<runtime::Cluster>,
+        frontend: Option<runtime::FrontendContract>,
+    ) {
         let graph_path = dir.parent().unwrap().join(format!("{deployment_id}-graph.bin"));
         fs::write(&graph_path, b"synthetic-graph-bytes").unwrap();
         let state_path = dir.parent().unwrap().join(format!("{deployment_id}-state.bin"));
@@ -2989,6 +3027,7 @@ mod tests {
                     graph: "decode".into(),
                     ..Default::default()
                 }],
+                frontend,
                 ..Default::default()
             }),
             ..Default::default()
@@ -3073,6 +3112,26 @@ mod tests {
                     node_count: 1,
                     ..Default::default()
                 }],
+                prepared_weights: Some(pwire::PreparedWeightCatalog {
+                    version: 1,
+                    views: vec![pwire::PreparedWeightView {
+                        name: "weights.all".into(),
+                        group: "misc".into(),
+                        dtype: "uint8".into(),
+                        element_bytes: 1,
+                        shape: vec![buf.len() as u64],
+                        stride: vec![1],
+                        layout_type: String::new(),
+                        allocation: 0,
+                        offset: 0,
+                        nbytes: buf.len() as u64,
+                        packing: None,
+                        sources: vec![],
+                        padding: vec![],
+                        statistics_domain: String::new(),
+                    }],
+                    unavailable: vec![],
+                }),
                 ..Default::default()
             };
             publish_ranks.push(PublishRank {
@@ -3489,8 +3548,11 @@ mod tests {
                     &mut global_resource_ids,
                 )
                 .unwrap();
-                assert!(rank.prepared_weights.is_none());
-                assert!(rank.compressed_prepared_weights.is_none());
+                assert!(
+                    rank.prepared_weights.is_some() || rank.compressed_prepared_weights.is_some(),
+                    "LCM-assembled rank {} should preserve PreparedWeightCatalog",
+                    rank.rank
+                );
             }
             if dep.tensor_parallel == 1 {
                 let actual = reconstruct_allocation(
@@ -5544,5 +5606,136 @@ mod tests {
             seen.get("sm120-tp4-cluster"),
             Some(&(4, 4, "exp-tp4".to_string(), 4))
         );
+    }
+
+    #[test]
+    fn assemble_lcm_deployments_requires_equal_frontend_contracts() {
+        let scratch = tempfile::tempdir().unwrap();
+        let atom_dir = scratch.path().join("atoms");
+        let (publisher, pub_info) = test_publisher();
+
+        let weights = vec![0x42u8; 256];
+        let alloc = WeightAllocationInput {
+            name: "weights".into(),
+            address: 0x1000,
+            nbytes: weights.len() as u64,
+        };
+        let views = vec![make_view(
+            "norm.weight",
+            "shared",
+            0x1000,
+            weights.len() as u64,
+            Some(PartitionSpec::Replicated),
+        )];
+        let retained = BTreeSet::from(["weights"]);
+        let atoms = extract_atoms(
+            &atom_dir,
+            &views,
+            &[alloc],
+            &retained,
+            &mut |_alloc, off, out| {
+                let start = off as usize;
+                out.copy_from_slice(&weights[start..start + out.len()]);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let effort_a = runtime::FrontendContract {
+            reasoning_effort: Some(runtime::EnumValues {
+                values: vec!["low".into(), "high".into()],
+                default_value: "high".into(),
+            }),
+            ..Default::default()
+        };
+        let effort_b = runtime::FrontendContract {
+            reasoning_effort: Some(runtime::EnumValues {
+                values: vec!["low".into(), "max".into()],
+                default_value: "max".into(),
+            }),
+            ..Default::default()
+        };
+
+        let dep_a = scratch.path().join("dep-a");
+        let dep_a2 = scratch.path().join("dep-a2");
+        let dep_b = scratch.path().join("dep-b");
+        let dep_none = scratch.path().join("dep-none");
+
+        publish_synthetic_lcm_core_with_options(
+            &dep_a,
+            &atom_dir,
+            &publisher,
+            "sm120-tp1-a",
+            &[weights.clone()],
+            &[atoms.clone()],
+            b"state-a",
+            None,
+            Some(effort_a.clone()),
+        );
+        publish_synthetic_lcm_core_with_options(
+            &dep_a2,
+            &atom_dir,
+            &publisher,
+            "sm120-tp1-a2",
+            &[weights.clone()],
+            &[atoms.clone()],
+            b"state-a2",
+            None,
+            Some(effort_a),
+        );
+        publish_synthetic_lcm_core_with_options(
+            &dep_b,
+            &atom_dir,
+            &publisher,
+            "sm120-tp1-b",
+            &[weights.clone()],
+            &[atoms.clone()],
+            b"state-b",
+            None,
+            Some(effort_b),
+        );
+        publish_synthetic_lcm_core_with_options(
+            &dep_none,
+            &atom_dir,
+            &publisher,
+            "sm120-tp1-none",
+            &[weights],
+            &[atoms],
+            b"state-none",
+            None,
+            None,
+        );
+
+        let ok_out = scratch.path().join("assembled-equal");
+        let report = assemble_lcm_deployments(&LcmAssembleRequest {
+            sources: &[dep_a.clone(), dep_a2],
+            output: &ok_out,
+            publishers: std::slice::from_ref(&pub_info),
+            accepted: "t",
+            target_accepted: "t",
+            key: publisher.signing_key(),
+            fail_on_divergence: true,
+        })
+        .unwrap();
+        assert_eq!(report.deployments, 2);
+
+        for (name, mismatch) in [("different-effort", dep_b), ("missing-frontend", dep_none)] {
+            let err_out = scratch.path().join(format!("assembled-{name}"));
+            let err = assemble_lcm_deployments(&LcmAssembleRequest {
+                sources: &[dep_a.clone(), mismatch],
+                output: &err_out,
+                publishers: std::slice::from_ref(&pub_info),
+                accepted: "t",
+                target_accepted: "t",
+                key: publisher.signing_key(),
+                fail_on_divergence: true,
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("source deployments disagree on frontend syntax"),
+                "{name}: {err}"
+            );
+        }
     }
 }

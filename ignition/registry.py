@@ -9,7 +9,7 @@ the pinned defaults that aliases name; a local directory or another Hugging Face
 repository replaces them for one invocation.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 import contextvars
 from dataclasses import dataclass, replace
@@ -64,20 +64,47 @@ def active_prog(prog: str):
         _ACTIVE_PROG.reset(token)
 
 
-def snapshot_directory(hub_cache: Path, checkpoint: Checkpoint) -> Path:
+def revision_snapshots(snapshots_dir: Path, revision: str) -> list[Path]:
+    """Return the exact revision path and matching ASCII-hex snapshot variants."""
+    exact = snapshots_dir / revision
+    candidates = [exact]
+    if is_commit_sha(revision):
+        lower = revision.lower()
+        if lower != revision:
+            candidates.append(snapshots_dir / lower)
+        if snapshots_dir.is_dir():
+            try:
+                for entry in sorted(snapshots_dir.iterdir()):
+                    if (entry.name not in (revision, lower) and is_commit_sha(entry.name)
+                            and entry.name.lower() == lower):
+                        candidates.append(entry)
+            except OSError:
+                pass
+    return candidates
+
+
+def snapshot_directory(
+    hub_cache: Path,
+    checkpoint: Checkpoint,
+    *,
+    shard_names: Callable[[Path], Sequence[str] | None] | None = None,
+) -> Path:
     """Resolve a checkpoint's local source or pinned hub-cache directory."""
     if Path(checkpoint.repository).is_absolute():
         return Path(checkpoint.repository)
     hub_cache = Path(hub_cache)
     name = f"models--{checkpoint.repository.replace('/', '--')}"
     exact = hub_cache / name / "snapshots" / checkpoint.revision
-    if _snapshot_cached(exact, checkpoint.overlay) or not hub_cache.is_dir():
+    if not hub_cache.is_dir():
         return exact
+    for snapshot in revision_snapshots(hub_cache / name / "snapshots", checkpoint.revision):
+        if _snapshot_cached(snapshot, checkpoint.overlay, shard_names=shard_names):
+            return snapshot
     for repository in sorted(hub_cache.iterdir()):
         if repository.name != name and repository.name.casefold() == name.casefold():
-            snapshot = repository / "snapshots" / checkpoint.revision
-            if _snapshot_cached(snapshot, checkpoint.overlay):
-                return snapshot
+            for snapshot in revision_snapshots(repository / "snapshots", checkpoint.revision):
+                if _snapshot_cached(snapshot, checkpoint.overlay, shard_names=shard_names):
+                    return snapshot
     return exact
 
 
@@ -96,14 +123,64 @@ def _csf_stored_bytes(container, snapshot):
     return stored
 
 
-def _snapshot_cached(snapshot: Path, overlay: CheckpointOverlay | None = None) -> bool:
+def _unindexed_stored_bytes(
+    snapshot: Path,
+    shard_names_hook: Callable[[Path], Sequence[str] | None] | None,
+    *,
+    require_complete: bool = True,
+) -> int | None:
+    """Validate recipe-declared unindexed shards and return summed bytes, or `None` when inapplicable.
+
+    During pre-download verification (`require_complete=False`), a hook
+    `FileNotFoundError` for not-yet-downloaded metadata is treated as
+    not applicable; other hook metadata errors are wrapped as `UsageError`.
+    """
+    if shard_names_hook is None:
+        return None
+    from ignition.preparation.checkpoint import validate_unindexed_shard_names
+
+    try:
+        raw_shards = shard_names_hook(snapshot)
+    except FileNotFoundError as error:
+        if not require_complete:
+            return None
+        raise UsageError(f"{snapshot} has unreadable checkpoint shard metadata: {error}") from error
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise UsageError(f"{snapshot} has unreadable checkpoint shard metadata: {error}") from error
+    if raw_shards is None:
+        return None
+    try:
+        shards = validate_unindexed_shard_names(raw_shards, source=str(snapshot))
+    except (ValueError, TypeError) as error:
+        raise UsageError(str(error)) from error
+    stored = 0
+    for shard in shards:
+        size = _local_shard_size(snapshot / shard)
+        if size is None:
+            if require_complete:
+                raise UsageError(f"{snapshot} is missing checkpoint shard: {shard}")
+            continue
+        if size <= 0:
+            raise UsageError(f"{snapshot} has an empty checkpoint shard: {shard}")
+        stored += size
+    return stored
+
+
+def _snapshot_cached(
+    snapshot: Path,
+    overlay: CheckpointOverlay | None = None,
+    *,
+    shard_names: Callable[[Path], Sequence[str] | None] | None = None,
+) -> bool:
     """Report whether every checkpoint file required by `snapshot` (and `overlay`, when set) is present.
 
     For overlay checkpoints, validates the overlay manifest, required files,
     manifest-declared file sizes, and carrier safetensors index and non-empty
     shard files in one pass via `check_overlay`. For plain indexed checkpoints,
     confirms every shard named by `weight_map` is a present canonical relative
-    `.safetensors` file.
+    `.safetensors` file. For unindexed checkpoints with a recipe `shard_names`
+    hook, an absent snapshot directory returns False without invoking the hook;
+    otherwise the hook must declare shards that are all present and non-empty.
     """
     try:
         if overlay is not None:
@@ -130,6 +207,10 @@ def _snapshot_cached(snapshot: Path, overlay: CheckpointOverlay | None = None) -
             single_path = safetensors_single_path(snapshot)
             if single_path is not None:
                 return single_path.stat().st_size > 0
+            if not snapshot.exists():
+                return False
+            if _unindexed_stored_bytes(snapshot, shard_names, require_complete=True) is not None:
+                return True
             return any(p.is_file() and p.stat().st_size > 0 for p in snapshot.glob("*.gguf"))
         index = json.loads(index_path.read_text())
         _, shard_names = parse_safetensors_index(index, str(snapshot), require_shards=True)
@@ -167,7 +248,7 @@ class ResolvedModel:
         """Return the checkpoint directory, which exists only once the revision is cached."""
         if self.directory is not None:
             return self.directory
-        return snapshot_directory(hub_cache, self.checkpoint)
+        return snapshot_directory(hub_cache, self.checkpoint, shard_names=self.recipe.shard_names)
 
     def assets(self, hub_cache: Path) -> Path:
         """Return the directory holding carrier safetensors and frontend assets."""
@@ -201,11 +282,18 @@ class ResolvedModel:
         `model_index.json` plus any locally present component indexes and non-empty
         shards, while `complete=True` requires every declared component and weight
         shard to be present and non-empty.
+
+        For recipes declaring `Recipe.shard_names`, when no container, Diffusers
+        snapshot, indexed safetensors manifest, or single-file safetensors payload
+        matches, `complete=False` skips the hook when a declared Hub snapshot
+        directory is absent, treats a hook `FileNotFoundError` as not applicable,
+        rejects present empty shards, and permits absent shards; `complete=True`
+        requires every declared shard to be present and non-empty.
         """
         snapshot = self.snapshot(hub_cache)
+        require_complete = self.directory is not None if complete is None else complete
         overlay = self.checkpoint.overlay
         if overlay is not None:
-            require_complete = self.directory is not None if complete is None else complete
             if not require_complete and not snapshot.exists():
                 return
             from ignition.preparation.checkpoint import check_overlay
@@ -223,7 +311,6 @@ class ResolvedModel:
             _csf_stored_bytes(container, snapshot)
             return
         if _is_diffusers_snapshot(snapshot):
-            require_complete = self.directory is not None if complete is None else complete
             _verify_diffusers_snapshot(snapshot, str(snapshot), require_complete=require_complete)
             return
         from ignition.preparation.checkpoint import (
@@ -239,12 +326,18 @@ class ResolvedModel:
                 if single_path is not None:
                     if single_path.stat().st_size <= 0:
                         raise UsageError(f"{snapshot} has an invalid safetensors file size")
-                return
-            index = json.loads(index_path.read_text())
+                    return
+            else:
+                index = json.loads(index_path.read_text())
         except FileNotFoundError:
             return
         except (OSError, ValueError) as error:
             raise UsageError(f"{snapshot} has an unreadable safetensors index: {error}") from error
+        if index_path is None:
+            if not require_complete and not snapshot.exists():
+                return
+            _unindexed_stored_bytes(snapshot, self.recipe.shard_names, require_complete=require_complete)
+            return
         try:
             parse_safetensors_index(index, str(snapshot))
         except ValueError as error:
@@ -252,7 +345,11 @@ class ResolvedModel:
 
     def cached(self, hub_cache: Path) -> bool:
         """Report whether every required checkpoint file (and overlay payload, when set) is cached."""
-        return _snapshot_cached(self.snapshot(hub_cache), self.checkpoint.overlay)
+        return _snapshot_cached(
+            self.snapshot(hub_cache),
+            self.checkpoint.overlay,
+            shard_names=self.recipe.shard_names,
+        )
 
 
 def aliases(recipes: Sequence[Recipe]) -> tuple[str, ...]:
@@ -689,8 +786,10 @@ def _replacement(qualified: Checkpoint, repository: str, revision: str, stored_b
     scale = stored_bytes / qualified.stored_bytes
     return replace(qualified, repository=repository, revision=revision, stored_bytes=stored_bytes,
                    device_bytes=round(qualified.device_bytes * scale),
-                   scale_compressed_device_bytes={encoding: round(size * scale)
+                   scale_compressed_device_bytes={encoding: max(1, round(size * scale))
                        for encoding, size in qualified.scale_compressed_device_bytes.items()},
+                   online_quantized_device_bytes={scope: max(1, round(size * scale))
+                       for scope, size in qualified.online_quantized_device_bytes.items()},
                    mapped_host_bytes=round(qualified.mapped_host_bytes * scale),
                    expansion_bytes=round(qualified.expansion_bytes * scale))
 
@@ -725,7 +824,8 @@ def _resolve_replacement(recipe: Recipe, qualified: Checkpoint, metadata: Path, 
     return inspected
 
 
-def _is_commit_sha(revision: str | None) -> bool:
+def is_commit_sha(revision: str | None) -> bool:
+    """Return whether `revision` is a pinned 40-hex Hub commit SHA."""
     return (
         isinstance(revision, str)
         and len(revision) == 40
@@ -739,12 +839,12 @@ def _snapshot_commit(downloaded: Path, filename: str) -> str | None:
     if depth < 0 or depth >= len(downloaded.parents):
         return None
     candidate = downloaded.parents[depth].name
-    return candidate if _is_commit_sha(candidate) else None
+    return candidate if is_commit_sha(candidate) else None
 
 
 def _pin_hub_revision(revision: str | None, downloaded: Path, filename: str) -> str | None:
     """Pin an unset or mutable Hub revision to the resolved 40-hex snapshot commit SHA."""
-    if _is_commit_sha(revision):
+    if is_commit_sha(revision):
         return revision
     return _snapshot_commit(downloaded, filename) or revision
 
@@ -836,7 +936,7 @@ def _hub_overlay_metadata(
             else:
                 before = rev_box[0]
                 rev_box[0] = _pin_hub_revision(before, manifest_path, overlay.manifest)
-                if not _is_commit_sha(before) and _is_commit_sha(rev_box[0]):
+                if not is_commit_sha(before) and is_commit_sha(rev_box[0]):
                     for key in [name for name, value in parsed_by_name.items() if value is None]:
                         del parsed_by_name[key]
                 try:
@@ -949,13 +1049,20 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
         else:
             from ignition.preparation.checkpoint import safetensors_index_path, safetensors_single_path
 
-            index = safetensors_index_path(directory)
-            single = None if index is not None else safetensors_single_path(directory)
-            stored = (_csf_stored_bytes(container, directory) if container is not None else
-                      _diffusers_stored_bytes(directory, str(directory), require_complete=True)
-                      if _is_diffusers_snapshot(directory) else
-                      _stored_bytes(index, str(directory)) if index is not None else
-                      single.stat().st_size if single is not None else qualified.stored_bytes)
+            if container is not None:
+                stored = _csf_stored_bytes(container, directory)
+            elif _is_diffusers_snapshot(directory):
+                stored = _diffusers_stored_bytes(directory, str(directory), require_complete=True)
+            elif (index := safetensors_index_path(directory)) is not None:
+                stored = _stored_bytes(index, str(directory))
+            elif (single := safetensors_single_path(directory)) is not None:
+                stored = single.stat().st_size
+            elif (
+                unindexed_bytes := _unindexed_stored_bytes(directory, recipe.shard_names, require_complete=True)
+            ) is not None:
+                stored = unindexed_bytes
+            else:
+                stored = qualified.stored_bytes
         replacement = _resolve_replacement(recipe, qualified, metadata, str(directory), revision, stored, str(directory))
         return ResolvedModel(recipe, replacement, directory)
     repository, _, revision = model.partition("@")
@@ -1010,7 +1117,7 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
         else:
             before = active_revision[0]
             active_revision[0] = _pin_hub_revision(before, config_path, config_path.name)
-            if not _is_commit_sha(before) and _is_commit_sha(active_revision[0]):
+            if not is_commit_sha(before) and is_commit_sha(active_revision[0]):
                 for key in [name for name, value in manifest_cache.items() if value is None]:
                     del manifest_cache[key]
             is_model_index = config_path.name == "model_index.json"
@@ -1052,7 +1159,7 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
                 else:
                     # The hub cache stores each file under its commit hash.
                     snapshot_revision = config_path.parent.name
-                    hub_revision = snapshot_revision if _is_commit_sha(snapshot_revision) else active_revision[0]
+                    hub_revision = snapshot_revision if is_commit_sha(snapshot_revision) else active_revision[0]
                     stored = (
                         _diffusers_stored_bytes(
                             config_path.parent,
@@ -1075,7 +1182,7 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
     matched_overlay = qualified.overlay
     depth = len(PurePosixPath(matched_overlay.assets_subdir).parts) if matched_overlay.assets_subdir else 0
     snapshot_root = config_path.parents[depth]
-    hub_revision = snapshot_root.name if _is_commit_sha(snapshot_root.name) else active_revision[0]
+    hub_revision = snapshot_root.name if is_commit_sha(snapshot_root.name) else active_revision[0]
     hub_prefix = f"{matched_overlay.assets_subdir}/" if matched_overlay.assets_subdir else ""
     stored = (
         _stored_bytes(

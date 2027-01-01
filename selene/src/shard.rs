@@ -13,8 +13,8 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    io::{ErrorKind, Read, Write},
-    net::{Shutdown, TcpStream},
+    io::{self, ErrorKind, Read, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -1770,6 +1770,269 @@ pub fn decode_agreed(payload: &[u8]) -> Result<HashMap<PrefixKey, bool>> {
 pub fn nonce() -> Result<[u8; 16]> {
     crate::shared::identity::random_bytes()
         .map_err(|error| record::io_failure("read a prefix record token", error))
+}
+
+/// Compare an accepted peer address against its expected rendezvous address after canonicalizing
+/// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to plain IPv4.
+pub(crate) fn peer_ip_matches(accepted: IpAddr, expected: IpAddr) -> bool {
+    accepted.to_canonical() == expected.to_canonical()
+}
+
+/// Family-matched TCP listeners shared across multi-host pool rendezvous and sharded disk join.
+///
+/// Binds at most one IPv4 (`0.0.0.0:0`) and one IPv6 (`[::]:0`) wildcard listener according to
+/// the canonical peer address families present, without relying on dual-stack socket options.
+pub struct PeerListeners {
+    v4: Option<(TcpListener, u16)>,
+    v6: Option<(TcpListener, u16)>,
+}
+
+impl PeerListeners {
+    pub(crate) fn bind(
+        local: &[SocketAddr],
+        existing: Option<Self>,
+        empty_message: &str,
+        context: &str,
+    ) -> Result<Self> {
+        if local.is_empty() {
+            return Err(invalid(empty_message));
+        }
+        let mut needs_v4 = false;
+        let mut needs_v6 = false;
+        for addr in local {
+            match addr.ip().to_canonical() {
+                IpAddr::V4(_) => needs_v4 = true,
+                IpAddr::V6(_) => needs_v6 = true,
+            }
+        }
+        let (prev_v4, prev_v6) = existing.map_or((None, None), |prev| (prev.v4, prev.v6));
+        let mut v4 = if needs_v4 { prev_v4 } else { None };
+        let mut v6 = if needs_v6 { prev_v6 } else { None };
+        if needs_v4 && v4.is_none() {
+            let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+                .map_err(|error| record::io_failure(&format!("listen for {context}"), error))?;
+            let port = listener
+                .local_addr()
+                .map_err(|error| record::io_failure(&format!("inspect {context} listener"), error))?
+                .port();
+            v4 = Some((listener, port));
+        }
+        if needs_v6 && v6.is_none() {
+            let listener = TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
+                .map_err(|error| record::io_failure(&format!("listen for {context}"), error))?;
+            let port = listener
+                .local_addr()
+                .map_err(|error| record::io_failure(&format!("inspect {context} listener"), error))?
+                .port();
+            v6 = Some((listener, port));
+        }
+        Ok(Self { v4, v6 })
+    }
+
+    pub fn v4_port(&self) -> Option<u16> {
+        self.v4.as_ref().map(|(_, port)| *port)
+    }
+
+    pub fn v6_port(&self) -> Option<u16> {
+        self.v6.as_ref().map(|(_, port)| *port)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v4(&self) -> Option<&TcpListener> {
+        self.v4.as_ref().map(|(listener, _)| listener)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v6(&self) -> Option<&TcpListener> {
+        self.v6.as_ref().map(|(listener, _)| listener)
+    }
+
+    pub(crate) fn advertised_address(&self, local: SocketAddr) -> Result<SocketAddr> {
+        let ip = local.ip().to_canonical();
+        let port = match ip {
+            IpAddr::V4(_) => self
+                .v4_port()
+                .ok_or_else(|| invalid("missing IPv4 peer listener"))?,
+            IpAddr::V6(_) => self
+                .v6_port()
+                .ok_or_else(|| invalid("missing IPv6 peer listener"))?,
+        };
+        Ok(SocketAddr::new(ip, port))
+    }
+
+    pub(crate) fn set_nonblocking(&self, context: &str) -> Result<()> {
+        for listener in self.listeners() {
+            listener.set_nonblocking(true).map_err(|error| {
+                record::io_failure(&format!("configure {context} listener"), error)
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn listeners(&self) -> impl Iterator<Item = &TcpListener> {
+        self.v4
+            .as_ref()
+            .map(|(listener, _)| listener)
+            .into_iter()
+            .chain(self.v6.as_ref().map(|(listener, _)| listener))
+    }
+
+    pub(crate) fn accept_links(
+        &self,
+        links: &mut [Option<Link>],
+        deadline: Instant,
+        timeout_message: &str,
+        accept_context: &str,
+        on_accepted: impl FnMut(TcpStream, SocketAddr, &mut [Option<Link>]) -> Result<()>,
+    ) -> Result<()> {
+        let active: Vec<&TcpListener> = self.listeners().collect();
+        accept_peer_slots_with(
+            links,
+            active.len(),
+            deadline,
+            ACCEPT_BACKOFF,
+            timeout_message,
+            accept_context,
+            |idx| active[idx].accept(),
+            on_accepted,
+        )
+    }
+}
+
+pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+const ACCEPT_WARN_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcceptDisposition {
+    /// Non-blocking listener has no pending peer connection or hit a per-connection or
+    /// interrupted accept error: continue polling without backing off.
+    RetryNow,
+    /// Transient resource or network pressure: back off briefly (bounded by remaining
+    /// deadline) and retry. Cross-platform `ErrorKind::OutOfMemory` maps here on all
+    /// targets; raw errno classification (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`, and
+    /// transient network errnos, plus `ENONET` on Linux) is Unix-specific.
+    Backoff,
+    /// Non-transient listener error (for example `EBADF`, `EINVAL`): fail immediately.
+    Fatal,
+}
+
+pub(crate) fn classify_accept_error(error: &io::Error) -> AcceptDisposition {
+    match error.kind() {
+        ErrorKind::WouldBlock
+        | ErrorKind::Interrupted
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionReset => return AcceptDisposition::RetryNow,
+        ErrorKind::OutOfMemory => return AcceptDisposition::Backoff,
+        _ => {}
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::EPROTO
+                | libc::ENETDOWN
+                | libc::EHOSTUNREACH
+                | libc::ENETUNREACH
+                | libc::EHOSTDOWN
+                | libc::ENOPROTOOPT
+                | libc::EOPNOTSUPP
+        )
+    ) {
+        return AcceptDisposition::Backoff;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(error.raw_os_error(), Some(libc::ENONET)) {
+        return AcceptDisposition::Backoff;
+    }
+    AcceptDisposition::Fatal
+}
+
+fn accept_timeout_error(timeout_message: &str, last_backoff_error: Option<&io::Error>) -> Error {
+    match last_backoff_error {
+        Some(error) => invalid(&format!(
+            "{timeout_message} (last transient accept error: {error})"
+        )),
+        None => invalid(timeout_message),
+    }
+}
+
+/// Poll all `listener_count` non-blocking listeners until every slot in `slots` is filled or
+/// `deadline` expires. Transient resource/network accept errors (`Backoff`) emit a rate-limited
+/// warning and continue scanning the remaining listeners in the same pass; if no listener made
+/// progress during the pass, the loop sleeps up to `backoff` (or `IDLE` when no backoff error
+/// occurred), bounded by the remaining time until `deadline`. If the deadline expires after
+/// transient backoff errors, the last observed error is attached to the timeout failure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accept_peer_slots_with<T, S>(
+    slots: &mut [Option<T>],
+    listener_count: usize,
+    deadline: Instant,
+    backoff: Duration,
+    timeout_message: &str,
+    accept_context: &str,
+    mut accept_at: impl FnMut(usize) -> io::Result<(S, SocketAddr)>,
+    mut on_accepted: impl FnMut(S, SocketAddr, &mut [Option<T>]) -> Result<()>,
+) -> Result<()> {
+    let mut last_backoff_error: Option<io::Error> = None;
+    let mut last_warn: Option<Instant> = None;
+    while slots.iter().any(Option::is_none) {
+        let mut accepted_any = false;
+        let mut backed_off = false;
+        for idx in 0..listener_count {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(accept_timeout_error(
+                    timeout_message,
+                    last_backoff_error.as_ref(),
+                ));
+            }
+            let (stream, address) = match accept_at(idx) {
+                Ok(pair) => {
+                    accepted_any = true;
+                    last_backoff_error = None;
+                    pair
+                }
+                Err(error) => match classify_accept_error(&error) {
+                    AcceptDisposition::RetryNow => continue,
+                    AcceptDisposition::Backoff => {
+                        let now = Instant::now();
+                        if last_warn.is_none_or(|prev| {
+                            now.saturating_duration_since(prev) >= ACCEPT_WARN_INTERVAL
+                        }) {
+                            eprintln!("warning: {accept_context}: {error}; retrying");
+                            last_warn = Some(now);
+                        }
+                        last_backoff_error = Some(error);
+                        backed_off = true;
+                        continue;
+                    }
+                    AcceptDisposition::Fatal => {
+                        return Err(record::io_failure(accept_context, error));
+                    }
+                },
+            };
+            on_accepted(stream, address, slots)?;
+            if slots.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        if !accepted_any && slots.iter().any(Option::is_none) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(accept_timeout_error(
+                    timeout_message,
+                    last_backoff_error.as_ref(),
+                ));
+            }
+            let delay = if backed_off { backoff } else { IDLE };
+            std::thread::sleep(delay.min(remaining));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

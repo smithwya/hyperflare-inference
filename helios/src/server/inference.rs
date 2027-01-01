@@ -39,6 +39,8 @@ pub struct Message {
 pub enum Part {
     Text(String),
     Image(String),
+    Video(String),
+    Audio(String),
     Reasoning(String),
     ToolCall {
         id: Option<String>,
@@ -53,6 +55,10 @@ pub enum Part {
         content: Vec<Part>,
         is_error: bool,
     },
+    /// Reference to a declared tool (inside a `tool_result` or a `system`
+    /// `tool_addition` block) that activates its schema at this point in the
+    /// conversation.
+    ToolReference(String),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tool {
@@ -67,6 +73,7 @@ pub struct Tool {
     /// Whether the client declared `parameters`; `parameters` holds an empty
     /// object schema otherwise.
     pub declared_parameters: bool,
+    pub defer_loading: bool,
     pub strict: bool,
     pub custom: bool,
     pub grammar: Option<ToolGrammar>,
@@ -82,12 +89,28 @@ pub enum ToolChoice {
     None,
     Required,
     Named(String),
+    /// Grammar- and validator-only subset of declared tools that leaves the rendered prompt
+    /// prefix invariant (`options["tools"]` and system instructions stay untouched).
+    Allowed {
+        tools: Vec<String>,
+        required: bool,
+    },
 }
 impl Tool {
     pub fn native_name(&self) -> String {
         match &self.namespace {
             Some(ns) => format!("{ns}__{}", self.name),
             None => self.name.clone(),
+        }
+    }
+
+    pub fn matches_native_name(&self, name: &str) -> bool {
+        match self.namespace.as_deref() {
+            None => self.name == name,
+            Some(namespace) => name
+                .strip_prefix(namespace)
+                .and_then(|rest| rest.strip_prefix("__"))
+                == Some(self.name.as_str()),
         }
     }
 }
@@ -160,7 +183,11 @@ pub struct Options {
     pub token_stops: Vec<Vec<u32>>,
     pub constraint: Option<Constraint>,
     pub ignore_eos: bool,
+    /// True on Responses `compaction_trigger` passes: preserves request controls
+    /// during prompt rendering and validation while generating an unconstrained summary.
+    pub compaction: bool,
     pub cache_salt: Option<String>,
+    pub cache_write_policy: crate::cache::PrefixCacheWritePolicy,
     pub template: Map<String, Value>,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -193,6 +220,9 @@ impl Request {
                 );
             }
         }
+        if !self.tools.is_empty() && self.tools.iter().all(|tool| tool.defer_loading) {
+            return Err("at least one tool must have defer_loading set to false".into());
+        }
         if self.tool_choice == ToolChoice::Required && self.tools.is_empty() {
             return Err("required tool choice needs at least one tool".into());
         }
@@ -201,7 +231,62 @@ impl Request {
                 return Err(format!("selected tool {name:?} is not declared in tools").into());
             }
         }
+        if let ToolChoice::Allowed { tools, required } = &self.tool_choice {
+            if *required && tools.is_empty() {
+                return Err(
+                    "allowed tool choice with require_tool_call needs at least one tool".into(),
+                );
+            }
+            for name in tools {
+                if !names.contains(name) {
+                    return Err(format!("allowed tool {name:?} is not declared in tools").into());
+                }
+            }
+        }
+        self.for_each_tool_reference::<Error>(|role, top_level, name| {
+            if top_level && role != Role::System {
+                return Err("tool_addition blocks are only allowed in system messages".into());
+            }
+            if !names.contains(name) {
+                return Err(format!("referenced tool {name:?} is not declared in tools").into());
+            }
+            Ok(())
+        })?;
         Ok(())
+    }
+    fn for_each_tool_reference<'a, E>(
+        &'a self,
+        mut f: impl FnMut(Role, bool, &'a str) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let Input::Conversation(messages) = &self.input else {
+            return Ok(());
+        };
+        for message in messages {
+            for part in &message.parts {
+                match part {
+                    Part::ToolReference(name) => f(message.role, true, name.as_str())?,
+                    Part::ToolResult { content, .. } => {
+                        for nested in content {
+                            if let Part::ToolReference(name) = nested {
+                                f(message.role, false, name.as_str())?;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Returns the names of declared tools referenced by `tool_reference` or
+    /// `tool_addition` blocks in the conversation history.
+    pub fn activated_deferred_tools(&self) -> std::collections::HashSet<&str> {
+        let mut activated = std::collections::HashSet::new();
+        let _ = self.for_each_tool_reference::<std::convert::Infallible>(|_, _, name| {
+            activated.insert(name);
+            Ok(())
+        });
+        activated
     }
     pub fn generation_count(&self) -> Result<usize> {
         let prompts = match &self.input {
@@ -220,13 +305,22 @@ pub fn unsupported(message: impl Into<String>) -> Error {
     Error::admission(AdmissionError::Feature, message.into())
 }
 
-fn content(parts: &[Part]) -> Result<Value> {
+fn content(parts: &[Part], allow_audio: bool) -> Result<Value> {
     let mut values = Vec::new();
     for part in parts {
         match part {
             Part::Text(text) => values.push(json!({"type":"text","text":text})),
+            Part::ToolReference(name) => values.push(json!({"type":"text","text":name})),
             Part::Image(url) => values.push(json!({"type":"image_url","image_url":{"url":url}})),
-            _ => return Err("tool result content must contain text or images".into()),
+            Part::Video(url) => values.push(json!({"type":"video_url","video_url":{"url":url}})),
+            Part::Audio(_) if allow_audio => values.push(json!({"type":"audio"})),
+            Part::Audio(_) => {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "input_audio is only supported in user messages",
+                ));
+            }
+            _ => return Err("tool result content must contain text, images, or videos".into()),
         }
     }
     if values.is_empty() {
@@ -254,7 +348,14 @@ pub fn template_messages(
         .any(|message| message.role == Role::Developer);
     let instructions: Vec<_> = messages
         .iter()
-        .filter(|m| lower_instructions && matches!(m.role, Role::System | Role::Developer))
+        .filter(|m| {
+            lower_instructions
+                && matches!(m.role, Role::System | Role::Developer)
+                && !m
+                    .parts
+                    .iter()
+                    .any(|part| matches!(part, Part::ToolReference(_)))
+        })
         .collect();
     if !instructions.is_empty() {
         let labeled = instructions.len() > 1 || instructions[0].role == Role::Developer;
@@ -282,7 +383,14 @@ pub fn template_messages(
     }
     let mut assistant_start = None;
     for (message_index, message) in messages.iter().enumerate() {
-        if lower_instructions && matches!(message.role, Role::System | Role::Developer) {
+        let has_tool_additions = message
+            .parts
+            .iter()
+            .any(|part| matches!(part, Part::ToolReference(_)));
+        if lower_instructions
+            && matches!(message.role, Role::System | Role::Developer)
+            && !has_tool_additions
+        {
             continue;
         }
         if message.role == Role::Assistant {
@@ -295,20 +403,27 @@ pub fn template_messages(
         let mut current = json!({"role": message.role, "content": ""});
         let mut ordinary = Vec::new();
         let mut ordinary_hints = Vec::new();
+        let mut system_additions: Vec<String> = Vec::new();
+        let mut result_references: Vec<String> = Vec::new();
         let flush = |current: &mut Value,
                      ordinary: &mut Vec<Part>,
                      hints: &mut Vec<usize>,
+                     additions: &mut Vec<String>,
                      out: &mut Vec<Value>|
          -> Result<()> {
-            current["content"] = content(ordinary)?;
+            current["content"] = content(ordinary, message.role == Role::User)?;
             ordinary.clear();
             if !hints.is_empty() {
                 current["_checkpoint_hints"] = json!(hints);
                 hints.clear();
             }
+            if !additions.is_empty() {
+                current["_tool_additions"] = json!(std::mem::take(additions));
+            }
             if current["content"] != ""
                 || current.get("reasoning_content").is_some()
                 || current.get("tool_calls").is_some()
+                || current.get("_tool_additions").is_some()
             {
                 out.push(current.clone());
             }
@@ -317,18 +432,35 @@ pub fn template_messages(
         };
         for (part_index, part) in message.parts.iter().enumerate() {
             match part {
-                Part::Text(_) | Part::Image(_) => {
+                Part::Text(_) | Part::Image(_) | Part::Video(_) | Part::Audio(_) => {
                     if current.get("tool_calls").is_some() {
-                        flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
+                        flush(
+                            &mut current,
+                            &mut ordinary,
+                            &mut ordinary_hints,
+                            &mut system_additions,
+                            &mut out,
+                        )?;
                     }
                     ordinary.push(part.clone());
                     if hints.contains(&(message_index, part_index + 1)) {
                         ordinary_hints.push(ordinary.len());
                     }
                 }
+                Part::ToolReference(name) => {
+                    if !system_additions.iter().any(|existing| existing == name) {
+                        system_additions.push(name.clone());
+                    }
+                }
                 Part::Reasoning(text) => {
                     if !ordinary.is_empty() || current.get("tool_calls").is_some() {
-                        flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
+                        flush(
+                            &mut current,
+                            &mut ordinary,
+                            &mut ordinary_hints,
+                            &mut system_additions,
+                            &mut out,
+                        )?;
                     }
                     let previous = current
                         .get("reasoning_content")
@@ -361,13 +493,28 @@ pub fn template_messages(
                     content: parts,
                     is_error,
                 } => {
-                    flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
+                    flush(
+                        &mut current,
+                        &mut ordinary,
+                        &mut ordinary_hints,
+                        &mut system_additions,
+                        &mut out,
+                    )?;
+                    for nested in parts {
+                        if let Part::ToolReference(tool_name) = nested
+                            && !result_references
+                                .iter()
+                                .any(|existing| existing == tool_name)
+                        {
+                            result_references.push(tool_name.clone());
+                        }
+                    }
                     let mut parts = parts.clone();
                     if *is_error && failure_text {
                         parts.insert(0, Part::Text("Tool execution failed:".into()));
                     }
                     let mut result =
-                        json!({"role":"tool","content":content(&parts)?,"is_error":is_error});
+                        json!({"role":"tool","content":content(&parts, false)?,"is_error":is_error});
                     if let Some(id) = id {
                         result["tool_call_id"] = json!(id);
                     }
@@ -382,7 +529,20 @@ pub fn template_messages(
                 }
             }
         }
-        flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
+        flush(
+            &mut current,
+            &mut ordinary,
+            &mut ordinary_hints,
+            &mut system_additions,
+            &mut out,
+        )?;
+        if !result_references.is_empty() {
+            out.push(json!({
+                "role": "system",
+                "content": "",
+                "_tool_additions": result_references,
+            }));
+        }
         if before == out.len() {
             out.push(json!({"role":message.role,"content":""}));
         }
@@ -425,6 +585,13 @@ fn order_tool_result_batch(messages: &mut [Value]) {
         if message["role"] != "tool" {
             continue;
         }
+        if message.get("tool_call_id").is_none()
+            && message["name"]
+                .as_str()
+                .is_some_and(|name| !name.trim().is_empty())
+        {
+            continue;
+        }
         let Some(id) = message.get("tool_call_id").and_then(Value::as_str) else {
             return;
         };
@@ -436,7 +603,7 @@ fn order_tool_result_batch(messages: &mut [Value]) {
         }
         slots.push((index, rank));
     }
-    // ID-less or ambiguous histories retain their template-defined behavior.
+    // Named standalone deliveries stay in their original slots.
     // Only complete messages move; intervening text and each payload stay intact.
     let mut results: Vec<_> = slots
         .iter()
@@ -548,6 +715,30 @@ mod tool_result_order_tests {
         );
         assert_eq!(reversed[2]["content"][1]["image_url"]["url"], "image:user");
         assert_eq!(reversed[3]["content"][0]["text"], "beta");
+    }
+
+    #[test]
+    fn standalone_delivery_stays_between_reordered_multimodal_results() {
+        let mut delivery = result(None, "delivery");
+        let Part::ToolResult { name, .. } = &mut delivery.parts[0] else {
+            unreachable!()
+        };
+        *name = Some("inbox".into());
+        let messages = lower(&[
+            calls(&[Some("a"), Some("b")]),
+            result(Some("b"), "beta"),
+            delivery,
+            result(Some("a"), "alpha"),
+        ]);
+        for (message, label) in messages[1..].iter().zip(["alpha", "delivery", "beta"]) {
+            assert_eq!(message["content"][0]["text"], label);
+            assert_eq!(
+                message["content"][1]["image_url"]["url"],
+                format!("image:{label}:1")
+            );
+        }
+        assert_eq!(messages[2]["name"], "inbox");
+        assert!(messages[2].get("tool_call_id").is_none());
     }
 
     #[test]

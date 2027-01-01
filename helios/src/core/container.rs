@@ -95,10 +95,83 @@ fn io(context: &str, error: io::Error) -> crate::Error {
     invalid(format!("{context}: {error}"))
 }
 
-#[derive(Debug, Clone, Copy)]
-struct TensorSpan {
-    offset: u64,
-    len: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TensorSpan {
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Validated safetensors container header parsed from raw header bytes.
+#[derive(Debug, Clone)]
+pub struct ParsedHeader {
+    pub data_start: u64,
+    pub data_len: u64,
+    pub format: String,
+    pub tensors: BTreeMap<String, TensorSpan>,
+}
+
+/// Validate raw safetensors header bytes against `data_start` and total container `file_size`.
+///
+/// Enforces zero-byte hygiene, duplicate-key rejection, `MAX_TENSORS`, U8 one-dimensional
+/// tensor metadata, alignment for non-padding tensors, and exact contiguous coverage of
+/// `file_size - data_start`.
+pub fn parse_header(header_bytes: &[u8], data_start: u64, file_size: u64) -> Result<ParsedHeader> {
+    if data_start > file_size {
+        return Err(invalid("core header exceeds file size"));
+    }
+    if header_bytes.contains(&0) {
+        return Err(invalid("core header contains a zero byte"));
+    }
+    let raw: RawHeader = serde_json::from_slice(header_bytes)
+        .map_err(|e| invalid(format!("invalid core header: {e}")))?;
+    let data_len = file_size - data_start;
+    let mut spans: Vec<(String, u64, u64)> = Vec::with_capacity(raw.tensors.len());
+    for (name, tensor) in raw.tensors {
+        let [begin, end] = tensor.data_offsets[..] else {
+            return Err(invalid(format!(
+                "tensor {name:?} requires two data offsets"
+            )));
+        };
+        if tensor.dtype != "U8" {
+            return Err(invalid(format!("tensor {name:?} is not U8")));
+        }
+        if tensor.shape.len() != 1 || tensor.shape[0] != end.saturating_sub(begin) {
+            return Err(invalid(format!("tensor {name:?} is not one-dimensional")));
+        }
+        if begin > end || end > data_len {
+            return Err(invalid(format!("tensor {name:?} exceeds container data")));
+        }
+        if !name.starts_with(ALIGNMENT_PREFIX) && begin % ALIGNMENT != 0 {
+            return Err(invalid(format!("tensor {name:?} is not aligned")));
+        }
+        spans.push((name, begin, end - begin));
+    }
+    spans.sort_by_key(|(_, offset, _)| *offset);
+    let mut cursor = 0u64;
+    for (name, offset, len) in &spans {
+        if *offset != cursor {
+            return Err(invalid(format!(
+                "tensor {name:?} leaves a container gap or overlap"
+            )));
+        }
+        cursor = cursor
+            .checked_add(*len)
+            .ok_or_else(|| invalid("container extent overflow"))?;
+    }
+    if cursor != data_len {
+        return Err(invalid(
+            "container tensors do not cover the payload exactly",
+        ));
+    }
+    Ok(ParsedHeader {
+        data_start,
+        data_len,
+        format: raw.format,
+        tensors: spans
+            .into_iter()
+            .map(|(name, offset, len)| (name, TensorSpan { offset, len }))
+            .collect(),
+    })
 }
 
 /// A pinned byte slice inside one core file.
@@ -355,59 +428,13 @@ impl Container {
         let mut header = vec![0u8; header_len as usize];
         file.read_exact_at(&mut header, 8)
             .map_err(|e| io("read container header", e))?;
-        if header.contains(&0) {
-            return Err(invalid("core header contains a zero byte"));
-        }
-        let raw: RawHeader = serde_json::from_slice(&header)
-            .map_err(|e| invalid(format!("invalid core header: {e}")))?;
-        let data_len = size - data_start;
-        let mut spans: Vec<(String, u64, u64)> = Vec::with_capacity(raw.tensors.len());
-        for (name, tensor) in raw.tensors {
-            let [begin, end] = tensor.data_offsets[..] else {
-                return Err(invalid(format!(
-                    "tensor {name:?} requires two data offsets"
-                )));
-            };
-            if tensor.dtype != "U8" {
-                return Err(invalid(format!("tensor {name:?} is not U8")));
-            }
-            if tensor.shape.len() != 1 || tensor.shape[0] != end.saturating_sub(begin) {
-                return Err(invalid(format!("tensor {name:?} is not one-dimensional")));
-            }
-            if begin > end || end > data_len {
-                return Err(invalid(format!("tensor {name:?} exceeds container data")));
-            }
-            if !name.starts_with(ALIGNMENT_PREFIX) && begin % ALIGNMENT != 0 {
-                return Err(invalid(format!("tensor {name:?} is not aligned")));
-            }
-            spans.push((name, begin, end - begin));
-        }
-        spans.sort_by_key(|(_, offset, _)| *offset);
-        let mut cursor = 0u64;
-        for (name, offset, len) in &spans {
-            if *offset != cursor {
-                return Err(invalid(format!(
-                    "tensor {name:?} leaves a container gap or overlap"
-                )));
-            }
-            cursor = cursor
-                .checked_add(*len)
-                .ok_or_else(|| invalid("container extent overflow"))?;
-        }
-        if cursor != data_len {
-            return Err(invalid(
-                "container tensors do not cover the payload exactly",
-            ));
-        }
+        let parsed = parse_header(&header, data_start, size)?;
         Ok(Self {
             file,
-            data_start,
-            data_len,
-            format: raw.format,
-            tensors: spans
-                .into_iter()
-                .map(|(name, offset, len)| (name, TensorSpan { offset, len }))
-                .collect(),
+            data_start: parsed.data_start,
+            data_len: parsed.data_len,
+            format: parsed.format,
+            tensors: parsed.tensors,
         })
     }
 
@@ -1163,9 +1190,9 @@ pub fn path_conflicts(candidate: &str, used: &BTreeSet<String>) -> bool {
 }
 
 /// Normalize one authenticated payload location to a deterministic companion
-/// candidate. Directory companions keep their path; packed tensors use their
-/// packed-to-path mapping when valid. Arbitrary packed tensor names normalize
-/// under `packed/` without failing installation.
+/// candidate. The path fits the location schema and never names the primary.
+/// Directory companions keep valid paths; packed tensors use their packed-to-path
+/// mapping or a sanitized leaf under `packed/`.
 pub fn normalized_payload_companion(file: &str, tensor: &str, identity: PayloadId) -> String {
     let leaf = |tensor: &str| {
         let mut leaf: String = tensor
@@ -1190,14 +1217,23 @@ pub fn normalized_payload_companion(file: &str, tensor: &str, identity: PayloadI
         leaf.truncate(96);
         leaf
     };
+    // Splitting a tensor name or adding a leaf can exceed the location schema's
+    // component limits even when the source name and filesystem path are valid.
+    let location = |path: String| {
+        if path != "model.safetensors" && super::schema::location_path(&path).is_ok() {
+            path
+        } else {
+            format!("companions/{}", identity.file_name())
+        }
+    };
     if file.is_empty() {
         if let Ok(path) = companion_path(tensor) {
-            return path;
+            return location(path);
         }
         return format!("packed/{}.safetensors", leaf(tensor));
     }
     if tensor == COMPANION_TENSOR && file.ends_with(".safetensors") {
-        return file.to_owned();
+        return location(file.to_owned());
     }
     if tensor == COMPANION_TENSOR {
         return format!("companions/{}", identity.file_name());
@@ -1212,11 +1248,7 @@ pub fn normalized_payload_companion(file: &str, tensor: &str, identity: PayloadI
     } else {
         format!("{parent}/{stem}/{}.safetensors", leaf(tensor))
     };
-    if path != "model.safetensors" && validate_relative_path(&path).is_ok() {
-        path
-    } else {
-        format!("companions/{}", identity.file_name())
-    }
+    location(path)
 }
 
 fn validate_format(format: &str) -> Result<()> {
@@ -1306,7 +1338,11 @@ fn open_relative_impl(root: &Path, relative: &str) -> Result<(PathBuf, Arc<File>
         let flags = libc::O_RDONLY
             | libc::O_NOFOLLOW
             | libc::O_CLOEXEC
-            | if intermediate { libc::O_DIRECTORY } else { 0 };
+            | if intermediate {
+                libc::O_DIRECTORY
+            } else {
+                libc::O_NONBLOCK
+            };
         let raw = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
         if raw < 0 {
             let context = if intermediate {
@@ -1320,7 +1356,17 @@ fn open_relative_impl(root: &Path, relative: &str) -> Result<(PathBuf, Arc<File>
         if intermediate {
             directory = opened;
         } else {
-            return Ok((root.join(relative), Arc::new(File::from(opened))));
+            let file = File::from(opened);
+            if !file
+                .metadata()
+                .map_err(|e| io("read core payload metadata", e))?
+                .is_file()
+            {
+                return Err(invalid(format!(
+                    "core path is not a regular file: {relative:?}"
+                )));
+            }
+            return Ok((root.join(relative), Arc::new(file)));
         }
     }
     Err(invalid("core path must name a file"))
@@ -2112,6 +2158,42 @@ mod tests {
     }
 
     #[test]
+    fn packed_companion_leaf_fits_with_the_safetensors_suffix() {
+        let id = PayloadId::of(b"layer weights");
+        let stem = "a".repeat(128 - ".safetensors".len());
+        let normalize = |name: &str| normalized_payload_companion("", name, id);
+        assert_eq!(
+            normalize(&format!("weights.{stem}")),
+            format!("weights/{stem}.safetensors")
+        );
+        let long_leaf = normalize(&format!("weights.{stem}b"));
+        assert_eq!(long_leaf, format!("companions/{id}.safetensors"));
+        crate::core::schema::location_path(&long_leaf).unwrap();
+    }
+
+    #[test]
+    fn extracting_a_tensor_from_a_deep_companion_fits_the_location_schema() {
+        let id = PayloadId::of(b"projection weights");
+        let file = format!("{}layer.safetensors", "group/".repeat(15));
+        crate::core::schema::location_path(&file).unwrap();
+        let extracted = normalized_payload_companion(&file, "projection", id);
+        assert_eq!(extracted, format!("companions/{id}.safetensors"));
+        crate::core::schema::location_path(&extracted).unwrap();
+    }
+
+    #[test]
+    fn single_tensor_companions_keep_only_valid_non_primary_paths() {
+        let id = PayloadId::of(b"weights");
+        let normalize = |file: &str| normalized_payload_companion(file, COMPANION_TENSOR, id);
+        let valid = "weights/layer.safetensors";
+        assert_eq!(normalize(valid), valid);
+        let fallback = format!("companions/{id}.safetensors");
+        assert_eq!(normalize("model.safetensors"), fallback);
+        let deep = format!("{}layer.safetensors", "group/".repeat(16));
+        assert_eq!(normalize(&deep), fallback);
+    }
+
+    #[test]
     fn packed_tensor_names_round_trip() {
         assert_eq!(
             packed_tensor_name("deployments/sm120-tp2/rank-0/graphs.safetensors").unwrap(),
@@ -2166,6 +2248,56 @@ mod tests {
         fs::write(outside_dir.join("payload.safetensors"), b"y").unwrap();
         std::os::unix::fs::symlink(&outside_dir, root.join("linked")).unwrap();
         assert!(open_relative(&root, "linked/payload.safetensors").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_relative_rejects_fifo_and_directory_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let scratch = Scratch::new("non-regular");
+        let root = scratch.join("root");
+        fs::create_dir_all(root.join("subdir")).unwrap();
+        fs::write(root.join("regular.safetensors"), b"ok").unwrap();
+
+        let fifo = root.join("pipe.safetensors");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let (tx, rx) = mpsc::channel();
+        let root_for_thread = root.clone();
+        let handle = std::thread::spawn(move || {
+            let result = open_relative(&root_for_thread, "pipe.safetensors").map(|_| ());
+            let _ = tx.send(result);
+        });
+        let fifo_result = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => result,
+            Err(error) => {
+                // Unblock a stuck O_RDONLY FIFO open before failing the test.
+                let _unblock = std::fs::OpenOptions::new().write(true).open(&fifo);
+                let _ = handle.join();
+                panic!("open_relative blocked on FIFO: {error}");
+            }
+        };
+        handle.join().unwrap();
+        let fifo_error = fifo_result.unwrap_err().to_string();
+        assert!(
+            fifo_error.contains("core path is not a regular file"),
+            "unexpected FIFO error: {fifo_error}"
+        );
+
+        let dir_error = open_relative(&root, "subdir").unwrap_err().to_string();
+        assert!(
+            dir_error.contains("core path is not a regular file"),
+            "unexpected directory error: {dir_error}"
+        );
+
+        let (_, file) = open_relative(&root, "regular.safetensors").unwrap();
+        let mut content = [0u8; 2];
+        file.read_exact_at(&mut content, 0).unwrap();
+        assert_eq!(&content, b"ok");
     }
 
     #[test]

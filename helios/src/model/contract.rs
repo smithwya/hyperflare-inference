@@ -63,17 +63,19 @@ contract_enum!(ValueSource {
     PromptLookaheadToken = 41, PromptLookaheadLength = 42, CoreParameter = 43,
     DiffusionStepIndex = 44, DiffusionStepCount = 45, ImageWidth = 46, ImageHeight = 47, VideoFrames = 48,
     LanguageIndex = 49, AudioTensor = 50, AudioFeatureSlot = 51, AudioLength = 52,
+    SharedPrefixLength = 53,
 });
 contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
 contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
-contract_enum!(ToolParserKind { QwenCoder = 1, GlmArgumentTags = 2, Dsml = 3, Xtml = 4, MiniMaxXml = 5, GemmaCall = 6, Atem = 7, TmlJson = 8, TaggedJson = 9, DelimitedArgsJson = 10 });
+contract_enum!(ToolParserKind { QwenCoder = 1, GlmArgumentTags = 2, Dsml = 3, Xtml = 4, MiniMaxXml = 5, GemmaCall = 6, Atem = 7, TmlJson = 8, TaggedJson = 9, DelimitedArgsJson = 10, XmlFunctionElements = 11 });
 contract_enum!(ReasoningParserKind { ThinkTags = 1, XtmlThink = 2, MmThink = 3, ChannelThought = 4, RecipientHeaders = 5, ContentHeaders = 6 });
-contract_enum!(ImagePreparationKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, PatchMerge = 9, PaddedGrid = 10, AreaBudget = 11, MaxSidePatchMerge = 12 });
-contract_enum!(ImageLayoutKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, Bracketed = 9, ClassToken = 10, RowBroken = 11 });
+contract_enum!(ImagePreparationKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, PatchMerge = 9, PaddedGrid = 10, AreaBudget = 11, MaxSidePatchMerge = 12, SlicedCanvas = 13 });
+contract_enum!(ImageLayoutKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, Bracketed = 9, ClassToken = 10, RowBroken = 11, SlicedCanvas = 12 });
 contract_enum!(GraphOperation {
     Init = 1, Restore = 2, Snapshot = 3, Prefill = 4, Decode = 5, Resume = 6,
     Vision = 7, Speculative = 8, Mixed = 9, ScoredPrefill = 12, TerminalPrefill = 14,
     DiffusionEncode = 15, DiffusionDenoise = 16, DiffusionDecode = 17, AudioEncode = 18,
+    Encode = 19,
 });
 contract_enum!(OutputKind {
     ImageRgbU8 = 1,
@@ -85,6 +87,8 @@ contract_enum!(OutputKind {
     Logprobs = 7,
     PromptLogprobs = 8,
     VideoNv12U8 = 9,
+    EmbeddingF32 = 10,
+    ScoreF32 = 11,
 });
 
 impl GraphOperation {
@@ -93,6 +97,10 @@ impl GraphOperation {
             self,
             Self::DiffusionEncode | Self::DiffusionDenoise | Self::DiffusionDecode
         )
+    }
+
+    pub const fn is_encode(self) -> bool {
+        matches!(self, Self::Encode)
     }
 
     pub const fn is_text_forward(self) -> bool {
@@ -118,6 +126,10 @@ impl OutputKind {
         matches!(self, Self::VideoNv12U8)
     }
 
+    pub const fn is_encode_output(self) -> bool {
+        matches!(self, Self::EmbeddingF32 | Self::ScoreF32)
+    }
+
     /// True for double-buffered per-frame telemetry outputs carried outside bulk `output_bindings`.
     pub const fn uses_frame_telemetry(self) -> bool {
         matches!(self, Self::TextTokens | Self::Logprobs | Self::PromptLogprobs)
@@ -139,8 +151,18 @@ impl OutputKind {
             | Self::AudioPcmF32
             | Self::TextTokens
             | Self::Logprobs
-            | Self::PromptLogprobs => None,
+            | Self::PromptLogprobs
+            | Self::EmbeddingF32
+            | Self::ScoreF32 => None,
         }
+    }
+
+    /// Return `D` for `[B, D]` float32 embedding or `[B, S]` float32 score buffer shapes.
+    pub fn encode_vector_dim(self, shape: &[usize]) -> Option<usize> {
+        if !self.is_encode_output() || shape.len() != 2 || shape[1] == 0 {
+            return None;
+        }
+        Some(shape[1])
     }
 
     /// Return `(width, height, frames)` for `[B, T, H * 3 / 2, W]` NV12 video buffer shapes.
@@ -276,6 +298,18 @@ impl OutputKind {
                 }
                 shape[1].checked_mul(shape[2])
             }
+            Self::EmbeddingF32 | Self::ScoreF32 => {
+                if dtype != Dtype::Float32
+                    || rate_hz != 0
+                    || shape.len() != 2
+                    || shape[1] == 0
+                {
+                    return Err(
+                        "output buffer dtype, shape, or rate_hz violates canonical OutputKind layout",
+                    );
+                }
+                Some(shape[1])
+            }
             Self::TextTokens | Self::Logprobs | Self::PromptLogprobs => unreachable!(),
         }
         .ok_or("output buffer shape element count overflow")?;
@@ -325,6 +359,7 @@ impl TryFrom<GraphKind> for GraphOperation {
             GraphKind::DiffusionDenoise => Self::DiffusionDenoise,
             GraphKind::DiffusionDecode => Self::DiffusionDecode,
             GraphKind::AudioEncode => Self::AudioEncode,
+            GraphKind::Encode => Self::Encode,
         })
     }
 }
@@ -769,9 +804,100 @@ pub struct FrontendContract {
     pub image_tokens: Option<ImageTokenLayout>,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub speech: Option<SpeechFrontendContract>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub reasoning_effort: Option<EnumValues>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub encode: Option<EncodeFrontendContract>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub transcription: Option<TranscriptionFrontendContract>,
 }
 
-/// Speech frontend metadata declaring supported languages and style instructions.
+/// Recipe-owned token framing and input options for stateless `ENCODE` cores.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct EncodeFrontendContract {
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub single_prefix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub single_suffix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub pair_prefix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub pair_query_prefix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub pair_doc_prefix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub pair_suffix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_instruction: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub allow_pretokenized: bool,
+}
+
+impl EncodeFrontendContract {
+    pub fn validate(&self, input_vocabulary: usize) -> Result<()> {
+        for slice in [
+            &self.single_prefix_tokens,
+            &self.single_suffix_tokens,
+            &self.pair_prefix_tokens,
+            &self.pair_query_prefix_tokens,
+            &self.pair_doc_prefix_tokens,
+            &self.pair_suffix_tokens,
+        ] {
+            if slice.iter().any(|&token| token as usize >= input_vocabulary) {
+                return Err(
+                    "encode frontend framing token exceeds input_vocabulary".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Accepted string values and the served default for an enumerated request option.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct EnumValues {
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub values: Vec<String>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_value: String,
+}
+
+impl EnumValues {
+    /// Rejects an empty, duplicated, or undefined vocabulary under the option's request name.
+    pub fn validate(&self, option: &str) -> Result<()> {
+        if self.values.is_empty() {
+            return Err(format!("{option} values must be nonempty and unique").into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for value in &self.values {
+            if value.is_empty() || !seen.insert(value.as_str()) {
+                return Err(format!("{option} values must be nonempty and unique").into());
+            }
+        }
+        if !self.default_value.is_empty() && !seen.contains(self.default_value.as_str()) {
+            return Err(format!("{option} default_value must appear in values").into());
+        }
+        Ok(())
+    }
+}
+
+/// Speech conditioning and default output limits for the spoken input.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "frontend", feature = "runtime-core"),
@@ -788,6 +914,10 @@ pub struct SpeechFrontendContract {
     pub default_language: String,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub supports_instructions: bool,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_max_tokens_per_input_token: u32,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_max_tokens_offset: u32,
 }
 
 impl SpeechFrontendContract {
@@ -807,6 +937,104 @@ impl SpeechFrontendContract {
     }
 }
 
+/// Audio transcription/translation prompt templates, language table, and default output limits.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct TranscriptionFrontendContract {
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub prompt_template: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub translation_prompt_template: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub languages: Vec<String>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_language: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_max_tokens_per_second: u32,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_max_tokens_offset: u32,
+}
+
+fn is_valid_transcription_language(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && trimmed == value
+        && trimmed.len() <= 32
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b' '))
+        && !matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "auto" | "null" | "none"
+        )
+}
+
+impl TranscriptionFrontendContract {
+    pub fn validate(&self) -> Result<()> {
+        if !self.prompt_template.is_empty() && self.prompt_template.trim().is_empty() {
+            return Err("transcription frontend prompt_template must not be whitespace-only".into());
+        }
+        if !self.translation_prompt_template.is_empty()
+            && self.translation_prompt_template.trim().is_empty()
+        {
+            return Err(
+                "transcription frontend translation_prompt_template must not be whitespace-only"
+                    .into(),
+            );
+        }
+        if self.prompt_template.is_empty() && self.translation_prompt_template.is_empty() {
+            return Err(
+                "transcription frontend requires a nonempty prompt_template or translation_prompt_template"
+                    .into(),
+            );
+        }
+        let mut seen_languages = std::collections::HashSet::new();
+        for language in &self.languages {
+            if !is_valid_transcription_language(language) {
+                return Err("transcription frontend languages contains an invalid language".into());
+            }
+            let folded = language.to_ascii_lowercase();
+            if !seen_languages.insert(folded) {
+                return Err("transcription frontend languages must be nonempty and unique".into());
+            }
+        }
+        if !self.default_language.is_empty() {
+            if !is_valid_transcription_language(&self.default_language) {
+                return Err("transcription frontend default_language is invalid".into());
+            }
+            if !self.languages.is_empty()
+                && !self
+                    .languages
+                    .iter()
+                    .any(|lang| lang.eq_ignore_ascii_case(&self.default_language))
+            {
+                return Err(
+                    "transcription frontend default_language must appear in languages".into(),
+                );
+            }
+        }
+        #[cfg(feature = "frontend")]
+        {
+            if !self.prompt_template.is_empty() {
+                crate::frontend::CompiledTranscriptionTemplate::compile(&self.prompt_template)?;
+            }
+            if !self.translation_prompt_template.is_empty() {
+                crate::frontend::CompiledTranscriptionTemplate::compile(
+                    &self.translation_prompt_template,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 #[cfg_attr(
     any(feature = "frontend", feature = "runtime-core"),
@@ -819,6 +1047,8 @@ impl SpeechFrontendContract {
 pub struct ImageTokenLayout {
     pub feature_token: u32,
     pub span: Option<ImageSpan>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub video_feature_token: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -839,7 +1069,12 @@ pub struct ImageSpan {
 }
 
 impl ImageTokenLayout {
-    /// The feature token and every token that the image span writes.
+    /// Whether `token` is a declared image or video feature placeholder token.
+    pub fn is_feature_token(&self, token: u32) -> bool {
+        token == self.feature_token || self.video_feature_token == Some(token)
+    }
+
+    /// The feature token(s) and every token that the image span writes.
     pub fn token_ids(&self) -> impl Iterator<Item = u32> + '_ {
         let span = self.span.iter().flat_map(|span| {
             [span.start_token, span.end_token]
@@ -847,7 +1082,9 @@ impl ImageTokenLayout {
                 .chain(span.interior_tokens.iter().copied())
                 .chain(span.unscoped_tokens.iter().copied())
         });
-        std::iter::once(self.feature_token).chain(span)
+        std::iter::once(self.feature_token)
+            .chain(self.video_feature_token)
+            .chain(span)
     }
 }
 
@@ -988,12 +1225,24 @@ impl PreparedContract {
         self.graphs.iter().any(|graph| graph.kind.is_diffusion())
     }
 
+    pub fn has_encode(&self) -> bool {
+        self.graphs.iter().any(|graph| graph.kind.is_encode())
+    }
+
     pub fn is_diffusion(&self) -> bool {
         self.has_diffusion()
     }
 
     pub fn is_diffusion_only(&self) -> bool {
-        self.has_diffusion() && !self.has_text()
+        self.has_diffusion() && !self.has_text() && !self.has_encode()
+    }
+
+    pub fn is_encode_only(&self) -> bool {
+        self.has_encode() && !self.has_text() && !self.has_diffusion()
+    }
+
+    pub fn is_zero_kv(&self) -> bool {
+        self.is_diffusion_only() || self.is_encode_only()
     }
 
     pub fn is_omni(&self) -> bool {
@@ -1012,6 +1261,44 @@ impl PreparedContract {
         self.graphs
             .iter()
             .any(|g| g.outputs.iter().any(|o| o.kind == OutputKind::TextTokens))
+    }
+
+    /// True when any graph in the contract declares an `AUDIO_PCM_F32` output binding.
+    pub fn has_audio_output(&self) -> bool {
+        self.graphs.iter().any(|g| {
+            g.outputs
+                .iter()
+                .any(|o| o.kind == OutputKind::AudioPcmF32)
+        })
+    }
+
+    fn is_dedicated_transcription_shape(&self) -> bool {
+        !self.has_diffusion()
+            && !self.has_audio_output()
+            && self.frontend.transcription.is_some()
+            && self.frontend.speech.is_none()
+            && self.frontend.tools.is_none()
+            && self.frontend.reasoning.is_none()
+            && self.frontend.reasoning_effort.is_none()
+            && self.frontend.encode.is_none()
+            && self.frontend.prefix_boundary.is_none()
+    }
+
+    /// True when the core is a dedicated non-chat audio transcription/translation core
+    /// (non-diffusion, text-output core with `audio_input`, no `AUDIO_PCM_F32` outputs,
+    /// `frontend.transcription` declaring at least one template, empty `assistant_marker`, and
+    /// no speech or chat-only frontend sections).
+    ///
+    /// Must stay aligned with `crate::core::schema::is_dedicated_transcription_contract`.
+    pub fn is_dedicated_transcription(&self) -> bool {
+        self.is_dedicated_transcription_shape()
+            && self.has_text_output()
+            && self.audio_input.enabled()
+            && self.frontend.assistant_marker.is_empty()
+            && self.frontend.transcription.as_ref().is_some_and(|tf| {
+                !tf.prompt_template.trim().is_empty()
+                    || !tf.translation_prompt_template.trim().is_empty()
+            })
     }
 
     pub fn graph(&self, name: &str) -> Result<&GraphContract> {
@@ -1057,7 +1344,15 @@ impl PreparedContract {
         }
         let has_text = self.has_text();
         let has_diffusion = self.has_diffusion();
+        let has_encode = self.has_encode();
+        if has_encode && (has_text || has_diffusion) {
+            return Err(
+                "stateless encode graphs cannot be mixed with text or diffusion graphs".into(),
+            );
+        }
         let diffusion_only = has_diffusion && !has_text;
+        let encode_only = has_encode;
+        let zero_kv = diffusion_only || encode_only;
         if has_diffusion {
             let Some(bounds) = &self.iteration_bounds else {
                 return Err("diffusion model contract requires iteration_bounds".into());
@@ -1066,13 +1361,32 @@ impl PreparedContract {
         } else if self.iteration_bounds.is_some() {
             return Err("iteration_bounds requires at least one diffusion graph".into());
         }
-        if ((!diffusion_only) && (self.vocabulary == 0 || self.cache.page_tokens == 0))
+        if encode_only
+            && (self.vocabulary != 0
+                || self.cache.page_tokens != 0
+                || !self.cache.regions.is_empty()
+                || !self.cache.page_tables.is_empty()
+                || self.vision.enabled()
+                || self.audio_input.enabled())
+        {
+            return Err(
+                "stateless encode model contract requires zero vocabulary, cache, vision, and audio input"
+                    .into(),
+            );
+        }
+        if ((!zero_kv) && (self.vocabulary == 0 || self.cache.page_tokens == 0))
             || self.input_vocabulary == 0
             || self.input_vocabulary < self.vocabulary
             || self.input_vocabulary > u32::MAX as usize
             || !matches!(self.frontend.position_dimensions, 0 | 3)
         {
             return Err("invalid prepared model contract vocabulary or geometry".into());
+        }
+        if let Some(encode_frontend) = &self.frontend.encode {
+            if !has_encode {
+                return Err("encode frontend contract requires at least one encode graph".into());
+            }
+            encode_frontend.validate(self.input_vocabulary)?;
         }
         if self.cache.page_tokens == 0 && !self.cache.page_tables.is_empty() {
             return Err("page-table views require a positive cache page size".into());
@@ -1081,12 +1395,24 @@ impl PreparedContract {
         self.audio_input.validate()?;
         validate_core_parameter_declarations(&self.core_parameters)?;
         let mut text_forward_count = 0usize;
+        let mut encode_graph_count = 0usize;
         let mut text_parameter_counts: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut encode_parameter_counts: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::new();
         let mut saw_diffusion = false;
         let mut saw_audio_encode = false;
         let mut bound_diffusion_parameters = std::collections::HashSet::new();
-        self.frontend.validate_for(!self.has_text_output())?;
+        let mut expected_encode_dims: Option<(Option<usize>, Option<usize>)> = None;
+        if self.frontend.transcription.is_some() && self.frontend.speech.is_some() {
+            return Err(
+                "transcription frontend cannot be combined with audio speech outputs or speech frontend on a shared audio_input"
+                    .into(),
+            );
+        }
+        let allow_empty_assistant_marker =
+            !self.has_text_output() || self.is_dedicated_transcription_shape();
+        self.frontend.validate_for(allow_empty_assistant_marker)?;
         if self.vision.enabled() != self.frontend.image_layout.is_some()
             || self.frontend.image_layout.is_some() != self.frontend.image_preparation.is_some()
         {
@@ -1112,6 +1438,9 @@ impl PreparedContract {
         if self.vision.enabled() != self.frontend.image_tokens.is_some()
             || self.frontend.image_tokens.as_ref().is_some_and(|layout| {
                 layout.feature_token as usize >= self.input_vocabulary
+                    || layout
+                        .video_feature_token
+                        .is_some_and(|token| token as usize >= self.input_vocabulary)
                     || layout.span.as_ref().is_some_and(|span| {
                         span.max_tokens == 0
                             || span.start_token == span.end_token
@@ -1150,7 +1479,23 @@ impl PreparedContract {
         }
         let mut names = std::collections::HashSet::new();
         for graph in &self.graphs {
-            if !names.insert(&graph.graph) || graph.state_rows_per_request == 0 {
+            if !names.insert(&graph.graph) {
+                return Err(
+                    "duplicate graph contract or invalid continuation-row requirement".into(),
+                );
+            }
+            if graph.kind == GraphOperation::Encode {
+                if !graph.state.is_empty()
+                    || graph.draft_cursor.is_some()
+                    || graph.pending_token.is_some()
+                    || graph.state_rows_per_request != 0
+                {
+                    return Err(
+                        "stateless encode graphs cannot declare continuation state or pending tokens"
+                            .into(),
+                    );
+                }
+            } else if graph.state_rows_per_request == 0 {
                 return Err(
                     "duplicate graph contract or invalid continuation-row requirement".into(),
                 );
@@ -1172,9 +1517,17 @@ impl PreparedContract {
             }
             let mut seen_outputs = std::collections::HashSet::new();
             let mut bulk_outputs = std::collections::HashSet::new();
+            let mut encode_embedding_dim: Option<usize> = None;
+            let mut encode_score_dim: Option<usize> = None;
             for output in &graph.outputs {
                 if output.buffer.is_empty() || !seen_outputs.insert(output.buffer.as_str()) {
                     return Err("graph outputs must have unique non-empty buffer names".into());
+                }
+                if output.kind.is_encode_output() != (descriptor.kind == GraphKind::Encode) {
+                    return Err(
+                        "EMBEDDING_F32 and SCORE_F32 outputs belong exclusively to encode graphs"
+                            .into(),
+                    );
                 }
                 let has_readback = descriptor
                     .output_bindings
@@ -1253,11 +1606,51 @@ impl PreparedContract {
                         buffer.nbytes,
                         output.rate_hz,
                     )?;
+                    match output.kind {
+                        OutputKind::EmbeddingF32 => {
+                            if encode_embedding_dim.is_some() {
+                                return Err(
+                                    "an encode graph may declare at most one EMBEDDING_F32 output"
+                                        .into(),
+                                );
+                            }
+                            encode_embedding_dim = output.kind.encode_vector_dim(&buffer.shape);
+                        }
+                        OutputKind::ScoreF32 => {
+                            if encode_score_dim.is_some() {
+                                return Err(
+                                    "an encode graph may declare at most one SCORE_F32 output"
+                                        .into(),
+                                );
+                            }
+                            encode_score_dim = output.kind.encode_vector_dim(&buffer.shape);
+                        }
+                        _ => {}
+                    }
                     if output.default_variant && !default_variant_kinds.insert(output.kind) {
                         return Err(
                             "at most one default_variant output is allowed per OutputKind".into(),
                         );
                     }
+                }
+            }
+            if descriptor.kind == GraphKind::Encode {
+                if encode_embedding_dim.is_none() && encode_score_dim.is_none() {
+                    return Err(
+                        "encode graph must declare at least one EMBEDDING_F32 or SCORE_F32 output"
+                            .into(),
+                    );
+                }
+                let dims = (encode_embedding_dim, encode_score_dim);
+                if let Some(expected) = expected_encode_dims {
+                    if expected != dims {
+                        return Err(
+                            "all encode graphs in a core must declare identical output kinds and dimensions"
+                                .into(),
+                        );
+                    }
+                } else {
+                    expected_encode_dims = Some(dims);
                 }
             }
             if bulk_outputs.len() != descriptor.output_bindings.len() {
@@ -1296,9 +1689,13 @@ impl PreparedContract {
             }
             let text_forward = descriptor.kind.is_text_forward();
             let is_diffusion_graph = descriptor.kind.is_diffusion();
+            let is_encode_graph = descriptor.kind == GraphKind::Encode;
             let is_audio_encode = descriptor.kind == GraphKind::AudioEncode;
             if text_forward {
                 text_forward_count += 1;
+            }
+            if is_encode_graph {
+                encode_graph_count += 1;
             }
             saw_diffusion |= is_diffusion_graph;
             saw_audio_encode |= is_audio_encode;
@@ -1356,18 +1753,43 @@ impl PreparedContract {
                     {
                         return Err("language_index belongs only to autoregressive graphs".into());
                     }
-                    if !self
+                    let has_languages = self
                         .frontend
                         .speech
                         .as_ref()
-                        .is_some_and(|speech| !speech.languages.is_empty())
-                    {
+                        .is_some_and(|s| !s.languages.is_empty())
+                        || self
+                            .frontend
+                            .transcription
+                            .as_ref()
+                            .is_some_and(|t| !t.languages.is_empty());
+                    if !has_languages {
                         return Err(
-                            "language_index requires non-empty frontend.speech.languages".into(),
+                            "language_index requires non-empty frontend.speech.languages or frontend.transcription.languages".into(),
                         );
                     }
                 }
                 let buffer = manifest.buffer(&input.buffer)?;
+                if input.source == ValueSource::SharedPrefixLength {
+                    if !is_encode_graph {
+                        return Err(
+                            "shared_prefix_length belongs only to encode graphs".into(),
+                        );
+                    }
+                    if input.indexing != InputIndexing::Scalar
+                        || !matches!(buffer.dtype, Dtype::Int32 | Dtype::Int64)
+                        || buffer.shape != [1]
+                        || input.value_offset != 0
+                        || input.padding != 0
+                        || !input.tensor.is_empty()
+                        || !input.parameter.is_empty()
+                    {
+                        return Err(
+                            "shared_prefix_length requires a scalar int32 or int64 [1] binding with zero offset and padding"
+                                .into(),
+                        );
+                    }
+                }
                 let mut stride = 1;
                 if buffer
                     .shape
@@ -1387,9 +1809,9 @@ impl PreparedContract {
                     return Err("invalid core-parameter graph binding".into());
                 }
                 if core_parameter {
-                    if !text_forward && !is_diffusion_graph {
+                    if !text_forward && !is_diffusion_graph && !is_encode_graph {
                         return Err(
-                            "core-parameter bindings belong only to text forward graphs or diffusion graphs"
+                            "core-parameter bindings belong only to text forward graphs, diffusion graphs, or encode graphs"
                                 .into(),
                         );
                     }
@@ -1419,6 +1841,11 @@ impl PreparedContract {
             if text_forward {
                 for name in &graph_parameters {
                     *text_parameter_counts.entry(*name).or_insert(0) += 1;
+                }
+            }
+            if is_encode_graph {
+                for name in &graph_parameters {
+                    *encode_parameter_counts.entry(*name).or_insert(0) += 1;
                 }
             }
             let prefix: Vec<_> = graph.inputs.iter().filter(|input| input.source == ValueSource::SpeculativePrefixLimit).collect();
@@ -1523,8 +1950,39 @@ impl PreparedContract {
         if self.audio_input.enabled() && !saw_audio_encode {
             return Err("enabled audio_input capacity requires an audio_encode graph".into());
         }
+        if self.frontend.transcription.is_some() {
+            if !self.audio_input.enabled() {
+                return Err("transcription frontend requires enabled audio_input capacity".into());
+            }
+            if !self.has_text_output() {
+                return Err(
+                    "transcription frontend requires text output and positive vocabulary".into(),
+                );
+            }
+            if self.has_audio_output() {
+                return Err(
+                    "transcription frontend cannot be combined with audio speech outputs or speech frontend on a shared audio_input"
+                        .into(),
+                );
+            }
+        }
         if !self.core_parameters.is_empty() {
-            if diffusion_only {
+            if encode_only {
+                if encode_graph_count == 0
+                    || self.core_parameters.iter().any(|parameter| {
+                        encode_parameter_counts
+                            .get(parameter.name.as_str())
+                            .copied()
+                            .unwrap_or(0)
+                            != encode_graph_count
+                    })
+                {
+                    return Err(
+                        "every selected encode graph must bind every declared core parameter"
+                            .into(),
+                    );
+                }
+            } else if diffusion_only {
                 if !saw_diffusion || bound_diffusion_parameters.len() != self.core_parameters.len() {
                     return Err(
                         "every declared core parameter must be bound by at least one selected diffusion graph"
@@ -1638,6 +2096,12 @@ impl FrontendContract {
         if let Some(speech) = &self.speech {
             speech.validate()?;
         }
+        if let Some(effort) = &self.reasoning_effort {
+            effort.validate("reasoning_effort")?;
+        }
+        if let Some(transcription) = &self.transcription {
+            transcription.validate()?;
+        }
         if let Some(tool) = &self.tools {
             let delimiters_ok = match tool.kind {
                 ToolParserKind::TaggedJson => {
@@ -1723,6 +2187,7 @@ impl FrontendContract {
                         Some("<tool_call>")
                     }
                     ToolParserKind::GemmaCall => Some("<|tool_call>"),
+                    ToolParserKind::XmlFunctionElements => Some("<function"),
                     ToolParserKind::TaggedJson => Some(tool.open.as_str()),
                     _ => None,
                 },
@@ -1783,6 +2248,36 @@ mod tests {
             contract.version = version;
             assert!(contract.validate(&manifest).is_err());
         }
+    }
+
+    #[test]
+    fn declared_request_vocabulary_requires_unique_values_and_a_listed_default() {
+        let declared = |values: &[&str], default: &str| EnumValues {
+            values: values.iter().map(|value| value.to_string()).collect(),
+            default_value: default.into(),
+        };
+        declared(&["low", "high"], "high")
+            .validate("reasoning_effort")
+            .unwrap();
+        declared(&["low", "high"], "")
+            .validate("reasoning_effort")
+            .unwrap();
+        for values in [&[][..], &["low", ""][..], &["low", "low"][..]] {
+            assert_eq!(
+                declared(values, "low")
+                    .validate("reasoning_effort")
+                    .unwrap_err()
+                    .to_string(),
+                "reasoning_effort values must be nonempty and unique"
+            );
+        }
+        assert_eq!(
+            declared(&["low"], "high")
+                .validate("reasoning_effort")
+                .unwrap_err()
+                .to_string(),
+            "reasoning_effort default_value must appear in values"
+        );
     }
 
     #[test]
@@ -1848,10 +2343,13 @@ mod tests {
     fn recipient_syntax_requires_matching_typed_parsers_and_known_identifiers() {
         assert_eq!(ToolParserKind::try_from(7).unwrap(), ToolParserKind::Atem);
         assert_eq!(ToolParserKind::try_from(10).unwrap(), ToolParserKind::DelimitedArgsJson);
+        assert_eq!(ToolParserKind::try_from(11).unwrap(), ToolParserKind::XmlFunctionElements);
         assert_eq!(ImagePreparationKind::try_from(12).unwrap(), ImagePreparationKind::MaxSidePatchMerge);
+        assert_eq!(ImagePreparationKind::try_from(13).unwrap(), ImagePreparationKind::SlicedCanvas);
         assert_eq!(ImageLayoutKind::try_from(11).unwrap(), ImageLayoutKind::RowBroken);
+        assert_eq!(ImageLayoutKind::try_from(12).unwrap(), ImageLayoutKind::SlicedCanvas);
         assert_eq!(ReasoningParserKind::try_from(5).unwrap(), ReasoningParserKind::RecipientHeaders);
-        for value in [0, 11, 999] { assert!(ToolParserKind::try_from(value).is_err()); }
+        for value in [0, 12, 999] { assert!(ToolParserKind::try_from(value).is_err()); }
         for value in [0, 7, 999] { assert!(ReasoningParserKind::try_from(value).is_err()); }
         let mut syntax = crate::model::testing::metadata().frontend;
         syntax.tools = Some(ToolParser {kind: ToolParserKind::Atem, wrapping_newlines: 0, tag_separator: String::new(), open: String::new(), close: String::new(), args_marker: String::new(), call_id_marker: String::new() });
@@ -2401,6 +2899,9 @@ mod tests {
                 assistant_marker: String::new(),
                 message_end_markers: vec![], prefix_boundary: None, image_tokens: None,
                 speech: None,
+                reasoning_effort: None,
+                encode: None,
+                transcription: None,
             },
             core_parameters: vec![CoreParameter {
                 name: "guidance_scale".into(),
@@ -3073,6 +3574,7 @@ mod tests {
         config.contract.frontend.image_tokens = Some(ImageTokenLayout {
             feature_token: 151_655,
             span: None,
+            video_feature_token: None,
         });
         config.contract.frontend.tools = Some(ToolParser {
             kind: ToolParserKind::TaggedJson,
@@ -3458,5 +3960,323 @@ mod tests {
             err.to_string().contains("iteration_bounds"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn transcription_contract_narrows_assistant_marker_and_requires_text_output() {
+        let mut config = crate::model::tests::config();
+        config.contract.audio_input = AudioInputCapabilities {
+            sample_rate: 16_000,
+            channels: 1,
+            max_samples: 16_000,
+            feature_slots: 2,
+            supports_ref_text: false,
+        };
+        config.contract.frontend.transcription = Some(TranscriptionFrontendContract {
+            prompt_template: "audio:{{ audio_samples }}".into(),
+            translation_prompt_template: String::new(),
+            languages: vec![],
+            default_language: String::new(),
+            default_max_tokens_per_second: 7,
+            default_max_tokens_offset: 32,
+        });
+        let manifest = crate::model::testing::manifest(&config);
+
+        // Translation-only contract (empty prompt_template, nonempty translation_prompt_template) is valid.
+        let translate_only = TranscriptionFrontendContract {
+            prompt_template: String::new(),
+            translation_prompt_template: "translate:{{ audio_samples }}".into(),
+            languages: vec![],
+            default_language: String::new(),
+            default_max_tokens_per_second: 7,
+            default_max_tokens_offset: 32,
+        };
+        translate_only.validate().unwrap();
+        // Both templates empty must fail validation.
+        let both_empty = TranscriptionFrontendContract {
+            prompt_template: String::new(),
+            translation_prompt_template: String::new(),
+            ..translate_only
+        };
+        assert!(both_empty.validate().is_err());
+
+        // Hybrid chat+ASR core declaring tools/reasoning/prefix_boundary MUST still require a
+        // nonempty assistant_marker.
+        let mut hybrid = config.contract.clone();
+        hybrid.frontend.assistant_marker.clear();
+        hybrid.frontend.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        let err = hybrid.validate(&manifest).unwrap_err();
+        assert!(
+            err.to_string().contains("assistant_marker") || err.to_string().contains("assistant"),
+            "hybrid transcription+reasoning core must reject empty assistant_marker, got: {err}"
+        );
+
+        // Audio-only TTS core (explicit AudioPcmF32 output without TextTokens) must reject
+        // frontend.transcription even when vocabulary > 0 and text_forward_count > 0.
+        let mut tts_only = config.contract.clone();
+        let mut tts_manifest = manifest.clone();
+        let mut next_addr = 0x3000_0000usize;
+        let mut cursor = (tts_manifest.input_frame_bytes + 7) & !7;
+        let mut add_buf = |m: &mut ExecutionManifest,
+                           name: &str,
+                           dtype: crate::execution::Dtype,
+                           shape: Vec<usize>,
+                           is_input: bool|
+         -> Option<crate::execution::InputBinding> {
+            let elems: usize = shape.iter().product();
+            let nbytes = elems * dtype.size();
+            let mut strides = vec![1usize; shape.len()];
+            for i in (0..shape.len().saturating_sub(1)).rev() {
+                strides[i] = strides[i + 1] * shape[i + 1];
+            }
+            let addr = next_addr;
+            next_addr += (nbytes + 255) & !255;
+            m.buffers.push(crate::execution::BufferDescriptor {
+                name: name.into(),
+                dtype,
+                shape,
+                strides,
+                nbytes,
+                address: addr,
+            });
+            if is_input {
+                let a = dtype.size().max(1);
+                cursor = (cursor + a - 1) & !(a - 1);
+                let off = cursor;
+                cursor += nbytes;
+                Some(crate::execution::InputBinding {
+                    buffer_name: name.into(),
+                    host_offset: off,
+                    nbytes,
+                })
+            } else {
+                None
+            }
+        };
+        let reserved = tts_manifest.graphs[0].input_bindings[..2].to_vec();
+        let ae_bindings = vec![
+            reserved[0].clone(),
+            reserved[1].clone(),
+            add_buf(&mut tts_manifest, "ae_slot", crate::execution::Dtype::Int32, vec![1], true).unwrap(),
+            add_buf(&mut tts_manifest, "ae_gen", crate::execution::Dtype::Int64, vec![1], true).unwrap(),
+            add_buf(&mut tts_manifest, "ae_feature_slot", crate::execution::Dtype::Int32, vec![1], true).unwrap(),
+            add_buf(&mut tts_manifest, "ae_length", crate::execution::Dtype::Int32, vec![1], true).unwrap(),
+            add_buf(&mut tts_manifest, "ae_tensor", crate::execution::Dtype::Float32, vec![1, 16_000], true).unwrap(),
+        ];
+        let mut ae_graph = tts_manifest.graphs[0].clone();
+        ae_graph.name = "audio_encode".into();
+        ae_graph.kind = crate::execution::GraphKind::AudioEncode;
+        ae_graph.handle = 99;
+        ae_graph.batch_capacity = 1;
+        ae_graph.token_capacity = 1;
+        ae_graph.prefill_capacity = 0;
+        ae_graph.input_bindings = ae_bindings;
+        ae_graph.output_bindings.clear();
+        ae_graph.tuned_bindings.clear();
+        tts_manifest.graphs.push(ae_graph);
+        tts_only.graphs.push(GraphContract {
+            graph: "audio_encode".into(),
+            kind: GraphOperation::AudioEncode,
+            inputs: vec![
+                crate::model::testing::binding("ae_slot", ValueSource::RequestSlot, InputIndexing::Scalar, 0, -1),
+                crate::model::testing::binding("ae_gen", ValueSource::RequestGeneration, InputIndexing::Scalar, 0, 0),
+                crate::model::testing::binding("ae_feature_slot", ValueSource::AudioFeatureSlot, InputIndexing::Scalar, 0, -1),
+                crate::model::testing::binding("ae_length", ValueSource::AudioLength, InputIndexing::Scalar, 0, 0),
+                crate::model::testing::binding("ae_tensor", ValueSource::AudioTensor, InputIndexing::Scalar, 0, 0),
+            ],
+            state: vec![],
+            state_rows_per_request: 1,
+            draft_cursor: None,
+            embedding_tables: vec![],
+            pending_token: None,
+            tuned_bindings: vec![],
+            outputs: vec![],
+        });
+        let audio_batches: std::collections::BTreeSet<usize> = tts_manifest
+            .graphs
+            .iter()
+            .filter(|g| {
+                matches!(
+                    g.kind,
+                    crate::execution::GraphKind::Prefill | crate::execution::GraphKind::Decode
+                )
+            })
+            .map(|g| g.batch_capacity)
+            .collect();
+        for batch in audio_batches {
+            add_buf(&mut tts_manifest, &format!("audio_pcm_b{batch}"), crate::execution::Dtype::Float32, vec![batch, 1, 64], false);
+        }
+        tts_manifest.input_frame_bytes = (cursor + 7) & !7;
+        for g in &mut tts_manifest.graphs {
+            if matches!(
+                g.kind,
+                crate::execution::GraphKind::Prefill | crate::execution::GraphKind::Decode
+            ) {
+                g.output_bindings.push(crate::execution::OutputReadback {
+                    buffer_name: format!("audio_pcm_b{}", g.batch_capacity),
+                    rank_zero_only: true,
+                });
+            }
+        }
+        let batch_by_graph: std::collections::HashMap<String, usize> = tts_manifest
+            .graphs
+            .iter()
+            .map(|g| (g.name.clone(), g.batch_capacity))
+            .collect();
+        let mut marked_default = false;
+        for g in &mut tts_only.graphs {
+            if matches!(g.kind, GraphOperation::Prefill | GraphOperation::Decode) {
+                let batch = batch_by_graph[&g.graph];
+                g.outputs = vec![OutputBinding {
+                    buffer: format!("audio_pcm_b{batch}"),
+                    kind: OutputKind::AudioPcmF32,
+                    rate_hz: 24_000,
+                    default_variant: !marked_default,
+                }];
+                marked_default = true;
+            }
+        }
+        assert!(!tts_only.has_text_output());
+        let err = tts_only.validate(&tts_manifest).unwrap_err();
+        assert!(
+            err.to_string().contains("text output"),
+            "non-text-output core must reject transcription frontend, got: {err}"
+        );
+
+        // Hybrid TTS + ASR core sharing a single audio_input must fail closed so transcription
+        // cannot force voice_cloning or conflate distinct audio-input geometries.
+        let mut hybrid_tts_asr = tts_only.clone();
+        hybrid_tts_asr.frontend.speech = Some(SpeechFrontendContract {
+            languages: vec!["en".into()],
+            default_language: "en".into(),
+            supports_instructions: false,
+            default_max_tokens_per_input_token: 0,
+            default_max_tokens_offset: 0,
+        });
+        for g in &mut hybrid_tts_asr.graphs {
+            if matches!(g.kind, GraphOperation::Prefill | GraphOperation::Decode) {
+                g.outputs.push(OutputBinding {
+                    buffer: "completion_records".into(),
+                    kind: OutputKind::TextTokens,
+                    rate_hz: 0,
+                    default_variant: false,
+                });
+            }
+        }
+        assert!(hybrid_tts_asr.has_text_output());
+        let err = hybrid_tts_asr.validate(&tts_manifest).unwrap_err();
+        assert!(
+            err.to_string().contains("shared audio_input"),
+            "hybrid speech+transcription core must fail closed, got: {err}"
+        );
+
+        // Transcription core binding LANGUAGE_INDEX must require non-empty transcription.languages.
+        let mut lang_idx_manifest = manifest.clone();
+        lang_idx_manifest.buffers.push(BufferDescriptor {
+            name: "language_index".into(),
+            address: 0x20_000,
+            nbytes: 4,
+            dtype: Dtype::Int32,
+            shape: vec![1],
+            strides: vec![1],
+        });
+        lang_idx_manifest.graphs[0].input_bindings.push(crate::execution::InputBinding {
+            buffer_name: "language_index".into(),
+            host_offset: 0,
+            nbytes: 4,
+        });
+        let mut lang_idx_contract = config.contract.clone();
+        let template_binding = lang_idx_contract.graphs[0].inputs[0].clone();
+        lang_idx_contract.graphs[0].inputs.push(ValueBinding {
+            buffer: "language_index".into(),
+            source: ValueSource::LanguageIndex,
+            parameter: String::new(),
+            ..template_binding
+        });
+        lang_idx_contract.frontend.transcription.as_mut().unwrap().languages.clear();
+        let lang_err = lang_idx_contract.validate(&lang_idx_manifest).unwrap_err();
+        assert!(
+            lang_err.to_string().contains("language_index"),
+            "empty transcription.languages with LANGUAGE_INDEX must fail validation, got: {lang_err}"
+        );
+        // Invalid or reserved language entries ("auto", non-ASCII, trailing space) fail validation.
+        for bad_lang in ["auto", "none", "null", "en ", "中文"] {
+            let mut bad_tf = lang_idx_contract.frontend.transcription.clone().unwrap();
+            bad_tf.languages = vec![bad_lang.into()];
+            assert!(
+                bad_tf.validate().is_err(),
+                "invalid transcription language {bad_lang:?} must be rejected"
+            );
+        }
+
+        let mut lang_cfg = config.clone();
+        lang_cfg.contract.frontend.position_dimensions = 0;
+        lang_cfg.contract.frontend.image_tokens = None;
+        lang_cfg.contract.vision = crate::model::VisionCapabilities::disabled();
+        lang_cfg.contract.frontend.transcription.as_mut().unwrap().languages =
+            vec!["en".into(), "zh".into(), "ja".into()];
+        let valid_data = crate::model::PromptData {
+            language_index: Some(2),
+            ..Default::default()
+        };
+        let prompt_tokens = [1u32, 2, 3, 4];
+        crate::model::validate_continuation_prompt_data(
+            &lang_cfg,
+            &prompt_tokens,
+            &valid_data,
+            prompt_tokens.len(),
+        )
+        .unwrap();
+        let oob_data = crate::model::PromptData {
+            language_index: Some(3),
+            ..Default::default()
+        };
+        assert!(
+            crate::model::validate_continuation_prompt_data(
+                &lang_cfg,
+                &prompt_tokens,
+                &oob_data,
+                prompt_tokens.len(),
+            )
+            .is_err()
+        );
+
+        // Omni core (text + diffusion + transcription) is never a dedicated ASR core and must
+        // reject an empty assistant_marker consistently across schema, contract, and capabilities.
+        let mut omni_asr = config.contract.clone();
+        omni_asr.frontend.assistant_marker.clear();
+        omni_asr.iteration_bounds = Some(IterationBounds {
+            default_steps: 1,
+            min_steps: 1,
+            max_steps: 4,
+        });
+        omni_asr.graphs.push(GraphContract {
+            graph: "diffusion_denoise".into(),
+            kind: GraphOperation::DiffusionDenoise,
+            inputs: Vec::new(),
+            state: Vec::new(),
+            state_rows_per_request: 0,
+            draft_cursor: None,
+            embedding_tables: Vec::new(),
+            pending_token: None,
+            tuned_bindings: Vec::new(),
+            outputs: Vec::new(),
+        });
+        assert!(omni_asr.has_diffusion());
+        assert!(!omni_asr.is_dedicated_transcription());
+        let omni_err = omni_asr.validate(&manifest).unwrap_err();
+        assert!(
+            omni_err.to_string().contains("nonempty delimiters"),
+            "omni core with transcription must reject empty assistant_marker, got: {omni_err}"
+        );
+        omni_asr.frontend.assistant_marker = "<|assistant|>".into();
+        let omni_caps = crate::model::CoreCapabilities::from_contract(&omni_asr, &manifest).unwrap();
+        assert!(!omni_caps.is_dedicated_audio_transcription());
     }
 }

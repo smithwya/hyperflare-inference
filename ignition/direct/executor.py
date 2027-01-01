@@ -29,7 +29,7 @@ import time
 
 import torch
 
-from ignition.preparation.host_ranks import receive_json, receive_object, send_json, send_object
+from ignition.preparation.host_ranks import receive_json, receive_structured, send_json, send_structured
 
 _RESERVED = ("frame_index", "submission_sequence")
 
@@ -178,7 +178,7 @@ class RankSteps:
     def run(self, step):
         """Execute a step on every rank; returns its graph nanoseconds on the slowest rank, as Helios takes them."""
         for peer in self.peers:
-            send_object(peer, step)
+            send_structured(peer, step)
         nanos = self.runner.run(step)
         for rank, peer in enumerate(self.peers, 1):
             try:
@@ -201,14 +201,27 @@ class RankSteps:
         if self.stopped:
             return
         self.stopped = True
-        for peer in self.peers:
-            send_object(peer, None)
+        primary = None
+        for rank, peer in enumerate(self.peers, 1):
+            try:
+                send_structured(peer, None)
+            except BaseException as error:
+                if primary is None:
+                    primary = error
+                else:
+                    primary.add_note(
+                        f"rank {rank} stop failed: {type(error).__name__}: {error}"
+                    )
+        if primary is not None:
+            # Skip unbounded local CUDA sync on peer transport failure so teardown
+            # unwinds promptly to PreparedRankGroup.close()'s watchdog.
+            raise primary
         self.runner.close()
 
 
 def serve_peer(model, connection, *, eager):
     """Execute rank zero's steps, in order, reporting each one's graph time, until it sends the stop message."""
     runner = StepRunner(model, eager=eager)
-    while (step := receive_object(connection)) is not None:
+    while (step := receive_structured(connection)) is not None:
         send_json(connection, {"graph_ns": runner.run(step)})
     runner.close()

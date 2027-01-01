@@ -30,10 +30,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 #[cfg(windows)]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 
 use ring::digest::{Context as DigestContext, SHA256};
 
@@ -265,8 +265,8 @@ fn core_asset_payloads(verified: &protection::VerifiedCore) -> BTreeSet<Vec<u8>>
 /// Directory cores normally place one payload per companion. A size-sharded
 /// container may place several payload tensors in one file; those locations keep
 /// the container directory and name but gain a tensor-derived leaf. Packed
-/// locations use their packed tensor mapping. Collisions append the payload
-/// identity, so different payloads never target one entry path.
+/// locations use their packed tensor mapping. On collision, append the payload
+/// identity if it fits the manifest limits, otherwise use an identity-only leaf.
 fn companion_name(
     file: &str,
     tensor: &str,
@@ -276,7 +276,7 @@ fn companion_name(
     let primary = "model.safetensors";
     let candidate = crate::core::container::normalized_payload_companion(file, tensor, identity);
     if candidate != primary
-        && crate::core::container::validate_relative_path(&candidate).is_ok()
+        && schema::location_path(&candidate).is_ok()
         && !crate::core::container::path_conflicts(&candidate, used)
     {
         used.insert(candidate.clone());
@@ -293,16 +293,20 @@ fn companion_name(
         format!("{parent}/{stem}-{}.safetensors", identity.to_hex())
     };
     if fallback != primary
-        && crate::core::container::validate_relative_path(&fallback).is_ok()
+        && schema::location_path(&fallback).is_ok()
         && !crate::core::container::path_conflicts(&fallback, used)
     {
         used.insert(fallback.clone());
         return Ok(fallback);
     }
-    let fallback = format!("companions/{}", identity.file_name());
-    if !crate::core::container::path_conflicts(&fallback, used) {
-        used.insert(fallback.clone());
-        return Ok(fallback);
+    // A source companion can already occupy the identity-only path.
+    let name = identity.file_name();
+    for parent in ["companions", "packed"] {
+        let fallback = format!("{parent}/{name}");
+        if !crate::core::container::path_conflicts(&fallback, used) {
+            used.insert(fallback.clone());
+            return Ok(fallback);
+        }
     }
     Err(format!("cannot assign a unique companion path to payload {identity}").into())
 }
@@ -625,6 +629,7 @@ impl Root {
             if let Some(path) = self.cached_blob_path(identity, length)? {
                 if let Some(progress) = &progress {
                     progress.record_local_source_bytes(length);
+                    progress.record_local_cache_reused_bytes(length);
                 }
                 available_blobs.insert(identity, path);
             }
@@ -1108,6 +1113,11 @@ impl Root {
     /// On a cache miss, the exact 4,096-byte safetensors companion header is
     /// written at offset 0 and the already-hashed, synced wrapper is hardlinked
     /// directly into `blobs/` without re-reading the source or re-hashing the file.
+    ///
+    /// Payloads larger than one streaming chunk overlap caller production,
+    /// SHA-256 hashing, and disk writes across a bounded aligned buffer pool,
+    /// using `O_DIRECT` on Linux filesystems that support it and releasing page
+    /// cache before closing.
     pub fn capture_streaming_payload<F>(
         &self,
         write_body: F,
@@ -1120,31 +1130,26 @@ impl Root {
         let transaction = Transaction::begin(self)?;
         let staged = transaction.staging_file("wrapped")?;
         let staged_result = (|| -> Result<Option<(Option<PayloadObject>, PayloadId, u64)>> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staged)
-                .map_err(failure)?;
-            let placeholder = [0u8; crate::core::container::ALIGNMENT as usize];
-            file.write_all(&placeholder).map_err(failure)?;
-            let mut writer = StreamingPayloadWriter {
-                output: io::BufWriter::with_capacity(crate::core::container::IO_CHUNK, file),
-                digest: DigestContext::new(&SHA256),
-                length: 0,
-            };
+            let (mut file, mut direct) = open_staged_payload_file(&staged).map_err(failure)?;
+            let mut header = AlignedChunk::new(crate::core::container::ALIGNMENT as usize)?;
+            if let Err(error) = file.write_all(header.as_slice()) {
+                if direct && is_direct_io_unsupported(&error) {
+                    clear_direct_io(&file).map_err(failure)?;
+                    direct = false;
+                    file.seek(SeekFrom::Start(0)).map_err(failure)?;
+                    file.write_all(header.as_slice()).map_err(failure)?;
+                } else {
+                    return Err(failure(error));
+                }
+            }
+            let mut writer = StreamingPayloadWriter::new(file, direct);
             write_body(&mut writer)?;
-            writer.output.flush().map_err(failure)?;
-            let mut file = writer
-                .output
-                .into_inner()
-                .map_err(|error| failure(error.into_error()))?;
-            let length = writer.length;
+            let (mut file, _direct, id, length) = writer.finish()?;
             if length == 0 {
                 drop(file);
                 let _ = fs::remove_file(&staged);
                 return Ok(None);
             }
-            let id = PayloadId::from_digest(writer.digest.finish());
             if let Some(existing) = self.payload(id)? {
                 drop(file);
                 let _ = fs::remove_file(&staged);
@@ -1160,9 +1165,11 @@ impl Root {
                 )
                 .into());
             }
+            header.as_mut_slice().copy_from_slice(&prefix);
             file.seek(SeekFrom::Start(0)).map_err(failure)?;
-            file.write_all(&prefix).map_err(failure)?;
+            file.write_all(header.as_slice()).map_err(failure)?;
             file.sync_all().map_err(failure)?;
+            crate::os::release_page_cache(&file);
             drop(file);
             Ok(Some((None, id, length)))
         })();
@@ -3461,6 +3468,7 @@ impl Root {
             }
             drop(guard);
             output.sync_all().map_err(failure)?;
+            crate::os::release_page_cache(&output);
             drop(output);
             let context = std::rc::Rc::try_unwrap(digest)
                 .map_err(|_| "payload digest remains shared".to_string())?
@@ -3706,16 +3714,400 @@ impl<R: Read> Read for ProgressReader<R> {
     }
 }
 
+/// Chunk size and bounded pool depth (16 MiB total) for streaming payload capture.
+const STREAMING_CHUNK_BYTES: usize = 4 << 20;
+const STREAMING_POOL_DEPTH: usize = 4;
+
+struct AlignedChunk {
+    address: usize,
+    len: usize,
+}
+
+// SAFETY: `AlignedChunk` uniquely owns its `crate::os::allocate_aligned`
+// allocation and is only shared read-only through `Arc<RecycledChunk>`.
+unsafe impl Send for AlignedChunk {}
+unsafe impl Sync for AlignedChunk {}
+
+impl AlignedChunk {
+    fn new(len: usize) -> Result<Self> {
+        if len == 0 {
+            return Err("aligned streaming chunk length must be non-zero".into());
+        }
+        let address = crate::os::allocate_aligned(len).map_err(failure)?;
+        // SAFETY: `allocate_aligned(len)` returned a valid, writable,
+        // 4 KiB-aligned allocation of `len` bytes exclusively owned by `Self`.
+        unsafe {
+            std::ptr::write_bytes(address as *mut u8, 0, len);
+        }
+        Ok(Self { address, len })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.address` is valid for reads of `self.len` initialized
+        // bytes for the lifetime of `self`.
+        unsafe { std::slice::from_raw_parts(self.address as *const u8, self.len) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `&mut self` guarantees exclusive access to `self.len`
+        // initialized writable bytes at `self.address`.
+        unsafe { std::slice::from_raw_parts_mut(self.address as *mut u8, self.len) }
+    }
+}
+
+impl Drop for AlignedChunk {
+    fn drop(&mut self) {
+        // SAFETY: `(self.address, self.len)` came from `crate::os::allocate_aligned(len)`
+        // and is freed exactly once on drop.
+        unsafe {
+            crate::os::free_aligned(self.address, self.len);
+        }
+    }
+}
+
+struct RecycledChunk {
+    buf: Option<AlignedChunk>,
+    len: usize,
+    recycle: Option<mpsc::Sender<AlignedChunk>>,
+}
+
+impl RecycledChunk {
+    fn bytes(&self) -> &[u8] {
+        &self.buf.as_ref().expect("chunk buffer alive").as_slice()[..self.len]
+    }
+}
+
+impl Drop for RecycledChunk {
+    fn drop(&mut self) {
+        if let (Some(buf), Some(recycle)) = (self.buf.take(), self.recycle.take()) {
+            let _ = recycle.send(buf);
+        }
+    }
+}
+
+fn is_direct_io_unsupported(error: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn try_enable_direct_io(file: &File) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is an open file descriptor owned by `file`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `F_SETFL` with `O_DIRECT` on an open file descriptor is safe;
+    // filesystems without direct-I/O support return `EINVAL` or `EOPNOTSUPP`.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_DIRECT) } < 0 {
+        let error = io::Error::last_os_error();
+        if is_direct_io_unsupported(&error) {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    Ok(true)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_enable_direct_io(_file: &File) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// Create the exclusive staging file once (`O_CREAT | O_EXCL`) and then attempt
+/// to enable `O_DIRECT` on Linux via `fcntl(F_SETFL)`. Separating creation from
+/// `O_DIRECT` prevents Linux VFS filesystems that run `vfs_create` before
+/// rejecting `O_DIRECT` from stranding a 0-byte file and failing retries with `EEXIST`.
+fn open_staged_payload_file(path: &Path) -> io::Result<(File, bool)> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let direct = try_enable_direct_io(&file)?;
+    Ok((file, direct))
+}
+
+#[cfg(target_os = "linux")]
+fn clear_direct_io(file: &File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is an open file descriptor owned by `file`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (flags & libc::O_DIRECT) != 0 {
+        // SAFETY: Clearing `O_DIRECT` via `F_SETFL` on an open descriptor is safe.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_DIRECT) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clear_direct_io(_file: &File) -> io::Result<()> {
+    Ok(())
+}
+
+/// Write a body chunk aligned to [`crate::core::container::ALIGNMENT`] while
+/// keeping `O_DIRECT` active for all aligned bytes and clearing it only for a
+/// final sub-4 KiB tail.
+fn write_aligned_body(file: &mut File, direct: &mut bool, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    if *direct {
+        let align = crate::core::container::ALIGNMENT as usize;
+        let aligned = bytes.len() & !(align - 1);
+        if aligned > 0 {
+            file.write_all(&bytes[..aligned]).map_err(failure)?;
+        }
+        if aligned < bytes.len() {
+            clear_direct_io(file).map_err(failure)?;
+            *direct = false;
+            file.write_all(&bytes[aligned..]).map_err(failure)?;
+        }
+        return Ok(());
+    }
+    file.write_all(bytes).map_err(failure)
+}
+
+struct StreamingPipeline {
+    free_rx: mpsc::Receiver<AlignedChunk>,
+    free_tx: mpsc::Sender<AlignedChunk>,
+    hash_tx: Option<mpsc::SyncSender<Arc<RecycledChunk>>>,
+    write_tx: Option<mpsc::SyncSender<Arc<RecycledChunk>>>,
+    write_failed: Arc<AtomicBool>,
+    hash_handle: Option<std::thread::JoinHandle<DigestContext>>,
+    write_handle: Option<std::thread::JoinHandle<Result<(File, bool)>>>,
+}
+
+impl StreamingPipeline {
+    fn start(mut file: File, mut direct: bool, mut digest: DigestContext) -> Result<Self> {
+        let (free_tx, free_rx) = mpsc::channel();
+        for _ in 0..STREAMING_POOL_DEPTH.saturating_sub(1) {
+            let _ = free_tx.send(AlignedChunk::new(STREAMING_CHUNK_BYTES)?);
+        }
+        let (hash_tx, hash_rx) = mpsc::sync_channel::<Arc<RecycledChunk>>(STREAMING_POOL_DEPTH);
+        let (write_tx, write_rx) = mpsc::sync_channel::<Arc<RecycledChunk>>(STREAMING_POOL_DEPTH);
+        let write_failed = Arc::new(AtomicBool::new(false));
+        let write_failed_worker = Arc::clone(&write_failed);
+
+        let hash_handle = std::thread::Builder::new()
+            .name("flare-payload-hash".into())
+            .spawn(move || {
+                while let Ok(chunk) = hash_rx.recv() {
+                    digest.update(chunk.bytes());
+                }
+                digest
+            })
+            .map_err(|error| format!("failed to spawn streaming payload hasher: {error}"))?;
+
+        let write_handle = match std::thread::Builder::new()
+            .name("flare-payload-write".into())
+            .spawn(move || -> Result<(File, bool)> {
+                while let Ok(chunk) = write_rx.recv() {
+                    if let Err(error) = write_aligned_body(&mut file, &mut direct, chunk.bytes()) {
+                        write_failed_worker.store(true, Ordering::Release);
+                        return Err(error);
+                    }
+                }
+                Ok((file, direct))
+            }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                drop(hash_tx);
+                let _ = hash_handle.join();
+                return Err(format!("failed to spawn streaming payload writer: {error}").into());
+            }
+        };
+
+        Ok(Self {
+            free_rx,
+            free_tx,
+            hash_tx: Some(hash_tx),
+            write_tx: Some(write_tx),
+            write_failed,
+            hash_handle: Some(hash_handle),
+            write_handle: Some(write_handle),
+        })
+    }
+
+    fn finish(mut self) -> Result<(File, bool, DigestContext)> {
+        self.hash_tx.take();
+        self.write_tx.take();
+        let write_result = match self.write_handle.take() {
+            Some(handle) => handle
+                .join()
+                .map_err(|_| "streaming payload writer thread panicked".to_string())?,
+            None => Err("streaming payload writer missing".into()),
+        };
+        let hash_result = match self.hash_handle.take() {
+            Some(handle) => handle
+                .join()
+                .map_err(|_| "streaming payload hasher thread panicked".to_string()),
+            None => Err("streaming payload hasher missing".into()),
+        };
+        let (file, direct) = write_result?;
+        let digest = hash_result?;
+        Ok((file, direct, digest))
+    }
+}
+
+impl Drop for StreamingPipeline {
+    fn drop(&mut self) {
+        self.hash_tx.take();
+        self.write_tx.take();
+        if let Some(handle) = self.write_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.hash_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Incremental writer passed to [`Root::capture_streaming_payload`].
 pub struct StreamingPayloadWriter {
-    output: io::BufWriter<File>,
-    digest: DigestContext,
+    file: Option<File>,
+    direct: bool,
+    digest: Option<DigestContext>,
+    current: Option<AlignedChunk>,
+    current_len: usize,
     length: u64,
+    pipeline: Option<StreamingPipeline>,
+    failed: bool,
 }
 
 impl StreamingPayloadWriter {
-    pub fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
-        use std::io::Write as _;
+    fn new(file: File, direct: bool) -> Self {
+        Self {
+            file: Some(file),
+            direct,
+            digest: Some(DigestContext::new(&SHA256)),
+            current: None,
+            current_len: 0,
+            length: 0,
+            pipeline: None,
+            failed: false,
+        }
+    }
+
+    fn flush_full_chunk(&mut self) -> Result<()> {
+        if self.pipeline.is_none() {
+            let file = self
+                .file
+                .take()
+                .ok_or_else(|| "streaming payload file missing".to_string())?;
+            let digest = self
+                .digest
+                .take()
+                .ok_or_else(|| "streaming payload digest missing".to_string())?;
+            match StreamingPipeline::start(file, self.direct, digest) {
+                Ok(pipeline) => self.pipeline = Some(pipeline),
+                Err(error) => {
+                    self.failed = true;
+                    return Err(error);
+                }
+            }
+        }
+        if self
+            .pipeline
+            .as_ref()
+            .is_some_and(|pipeline| pipeline.write_failed.load(Ordering::Acquire))
+        {
+            self.failed = true;
+            let pipeline = self.pipeline.take().expect("pipeline present");
+            return pipeline.finish().map(|_| ());
+        }
+        let next = self
+            .pipeline
+            .as_ref()
+            .expect("pipeline started")
+            .free_rx
+            .recv()
+            .map_err(|_| "streaming payload buffer pool closed unexpectedly".to_string())?;
+        let filled = self
+            .current
+            .replace(next)
+            .expect("current chunk buffer alive");
+        let len = std::mem::replace(&mut self.current_len, 0);
+        let pipeline = self.pipeline.as_ref().expect("pipeline started");
+        let chunk = Arc::new(RecycledChunk {
+            buf: Some(filled),
+            len,
+            recycle: Some(pipeline.free_tx.clone()),
+        });
+        let sent_hash = pipeline
+            .hash_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(Arc::clone(&chunk)).is_ok());
+        let sent_write = pipeline
+            .write_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(chunk).is_ok());
+        if !sent_hash || !sent_write {
+            self.failed = true;
+            let pipeline = self.pipeline.take().expect("pipeline present");
+            return pipeline.finish().map(|_| ());
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(File, bool, PayloadId, u64)> {
+        if self.failed {
+            return Err("streaming payload write previously failed".into());
+        }
+        if let Some(pipeline) = self.pipeline.take() {
+            if self.current_len > 0 && !pipeline.write_failed.load(Ordering::Acquire) {
+                let final_buf = self.current.take().expect("current chunk buffer alive");
+                let len = std::mem::replace(&mut self.current_len, 0);
+                let chunk = Arc::new(RecycledChunk {
+                    buf: Some(final_buf),
+                    len,
+                    recycle: None,
+                });
+                if let Some(tx) = pipeline.hash_tx.as_ref() {
+                    let _ = tx.send(Arc::clone(&chunk));
+                }
+                if let Some(tx) = pipeline.write_tx.as_ref() {
+                    let _ = tx.send(chunk);
+                }
+            }
+            let (file, direct, digest) = pipeline.finish()?;
+            return Ok((file, direct, PayloadId::from_digest(digest.finish()), self.length));
+        }
+        let mut file = self
+            .file
+            .take()
+            .ok_or_else(|| "streaming payload file missing".to_string())?;
+        let mut digest = self
+            .digest
+            .take()
+            .ok_or_else(|| "streaming payload digest missing".to_string())?;
+        if self.current_len > 0 {
+            let chunk = self.current.as_ref().expect("current chunk buffer alive");
+            let slice = &chunk.as_slice()[..self.current_len];
+            digest.update(slice);
+            write_aligned_body(&mut file, &mut self.direct, slice)?;
+        }
+        Ok((file, self.direct, PayloadId::from_digest(digest.finish()), self.length))
+    }
+
+    pub fn write_all(&mut self, mut bytes: &[u8]) -> Result<()> {
+        if self.failed {
+            return Err("streaming payload write previously failed".into());
+        }
         if bytes.is_empty() {
             return Ok(());
         }
@@ -3723,8 +4115,22 @@ impl StreamingPayloadWriter {
             .length
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| "streaming payload length overflow".to_string())?;
-        self.digest.update(bytes);
-        self.output.write_all(bytes).map_err(failure)
+        if self.current.is_none() {
+            self.current = Some(AlignedChunk::new(STREAMING_CHUNK_BYTES)?);
+        }
+        while !bytes.is_empty() {
+            if self.current_len == STREAMING_CHUNK_BYTES {
+                self.flush_full_chunk()?;
+            }
+            let current = self.current.as_mut().expect("current chunk buffer alive");
+            let space = STREAMING_CHUNK_BYTES - self.current_len;
+            let take = space.min(bytes.len());
+            current.as_mut_slice()[self.current_len..self.current_len + take]
+                .copy_from_slice(&bytes[..take]);
+            self.current_len += take;
+            bytes = &bytes[take..];
+        }
+        Ok(())
     }
 
     pub fn length(&self) -> u64 {
@@ -3965,6 +4371,16 @@ fn write_primary(
 ) -> Result<()> {
     use prost::Message;
     let metadata = &source.metadata;
+    let encoded = {
+        let set = wire::LocationSet {
+            version: metadata.locations.version,
+            locations,
+            available_deployments: source.deployments.clone(),
+            external_repositories: Vec::new(),
+        };
+        schema::validate_locations(&set)?;
+        set.encode_to_vec()
+    };
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -3993,13 +4409,6 @@ fn write_primary(
         }
         writer.add(&name, stored_nbytes, Source::Slice(tensor))?;
     }
-    let encoded = wire::LocationSet {
-        version: metadata.locations.version,
-        locations,
-        available_deployments: source.deployments.clone(),
-        external_repositories: Vec::new(),
-    }
-    .encode_to_vec();
     writer.add(
         reader::LOCATIONS,
         encoded.len() as u64,
@@ -4607,11 +5016,10 @@ struct Lock(File);
 #[cfg(unix)]
 impl Drop for Lock {
     fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
         // A concurrent `fork()` can briefly inherit this open file description before `execve`
         // closes it via `O_CLOEXEC`. Unlock explicitly so releasing the guard frees the `flock`
         // immediately instead of keeping it held until the child reaches `execve`.
-        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        let _ = flock_retry(&self.0, libc::LOCK_UN);
     }
 }
 
@@ -4672,8 +5080,22 @@ fn open_lock(path: &Path) -> Result<File> {
 }
 
 #[cfg(unix)]
-fn lock(file: &File, exclusive: bool, blocking: bool) -> io::Result<()> {
+fn flock_retry(file: &File, mode: libc::c_int) -> io::Result<()> {
     use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: `file` owns a live open file descriptor for the duration of the call.
+        if unsafe { libc::flock(file.as_raw_fd(), mode) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn lock(file: &File, exclusive: bool, blocking: bool) -> io::Result<()> {
     let mut mode = if exclusive {
         libc::LOCK_EX
     } else {
@@ -4682,10 +5104,7 @@ fn lock(file: &File, exclusive: bool, blocking: bool) -> io::Result<()> {
     if !blocking {
         mode |= libc::LOCK_NB;
     }
-    if unsafe { libc::flock(file.as_raw_fd(), mode) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    flock_retry(file, mode)
 }
 
 #[cfg(windows)]
@@ -4779,7 +5198,13 @@ fn validate_hit(
         )
         .into());
     }
-    verify_slice(object.slice(), declared, progress)
+    let result = verify_slice(object.slice(), declared, progress);
+    crate::os::release_page_cache_range(
+        object.slice().file(),
+        object.slice().offset(),
+        object.slice().len(),
+    );
+    result
 }
 
 /// Hash a complete file and compare it with a declared container identity.
@@ -4876,7 +5301,7 @@ fn is_symlink_loop(error: &io::Error) -> bool {
 
 /// True when `error` indicates the filesystem refused hardlink creation (cross-device, unsupported
 /// filesystem, link-count limit, or permission denial on a link-incapable mount).
-fn is_hardlink_refusal(error: &io::Error) -> bool {
+pub(crate) fn is_hardlink_refusal(error: &io::Error) -> bool {
     if matches!(
         error.kind(),
         io::ErrorKind::CrossesDevices
@@ -6910,13 +7335,50 @@ mod tests {
 
     /// Replace a sealed entry file with `temporary`. Windows refuses to replace a
     /// read-only file, so the seal is lifted first; callers close their handles to it.
+    /// External filesystem filters on Windows can transiently hold a newly written or
+    /// unsealed file and reject the rename with `ERROR_ACCESS_DENIED` or
+    /// `ERROR_SHARING_VIOLATION`, so Windows retries those errors with bounded backoff.
     fn replace_sealed(temporary: &Path, path: &Path) {
         #[cfg(windows)]
         {
+            use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
             let mut permissions = fs::metadata(path).unwrap().permissions();
-            permissions.set_readonly(false);
-            fs::set_permissions(path, permissions).unwrap();
+            if permissions.readonly() {
+                permissions.set_readonly(false);
+                fs::set_permissions(path, permissions).unwrap();
+            }
+            const MAX_ATTEMPTS: usize = 12;
+            let mut last_error = None;
+            for attempt in 0..MAX_ATTEMPTS {
+                match fs::rename(temporary, path) {
+                    Ok(()) => return,
+                    Err(error)
+                        if (error.kind() == io::ErrorKind::PermissionDenied
+                            || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
+                            && attempt + 1 < MAX_ATTEMPTS =>
+                    {
+                        last_error = Some(error);
+                        if attempt == 0 {
+                            std::thread::yield_now();
+                        } else {
+                            let delay_ms = (1u64 << (attempt - 1).min(7)).min(100);
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                        }
+                    }
+                    Err(error) => {
+                        last_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            panic!(
+                "replace_sealed rename {} -> {} failed: {}",
+                temporary.display(),
+                path.display(),
+                last_error.unwrap()
+            );
         }
+        #[cfg(not(windows))]
         fs::rename(temporary, path).unwrap();
     }
 
@@ -7342,6 +7804,7 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
         output.sync_all().unwrap();
+        drop(output);
         rewrite_primary(
             &directory,
             vec![wire::PayloadLocation {
@@ -7525,6 +7988,7 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
         output.sync_all().unwrap();
+        drop(output);
         rewrite_primary(
             &directory,
             vec![
@@ -8064,6 +8528,83 @@ mod tests {
             assert_eq!(&stored, bytes);
         }
     }
+
+    #[test]
+    fn colliding_truncated_tensor_names_reopen_after_install() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let directory = temporary.0.join("colliding-tensors");
+        let first = b"11111111";
+        let second = b"22222222";
+        let publisher = publish_fixture(
+            &directory,
+            &[("first", first), ("second", second)],
+            &[(PayloadId::of(first), 0), (PayloadId::of(second), 8)],
+        );
+        let stem = "a".repeat(96);
+        let tensors: [(&str, &[u8]); 2] =
+            [(&format!("{stem}0"), first), (&format!("{stem}1"), second)];
+        let locations = tensors
+            .iter()
+            .map(|&(name, bytes)| wire::PayloadLocation {
+                payload_id: PayloadId::of(bytes).as_bytes().to_vec(),
+                tensor: name.into(),
+                ..Default::default()
+            })
+            .collect();
+        rewrite_primary_tensors(&directory, locations, &tensors);
+
+        let open = || core_source(&directory, &publisher);
+        let entry = root.install_core(open(), "collision", "entry").unwrap();
+        root.verify_ready(&entry, &open()).unwrap();
+        let installed = reader::Metadata::open(entry.directory()).unwrap();
+        let shared = format!("packed/{stem}.safetensors");
+        let mut shared_count = 0;
+        for bytes in [first, second] {
+            let id = PayloadId::of(bytes);
+            let location = installed
+                .locations
+                .locations
+                .iter()
+                .find(|loc| loc.payload_id == id.as_bytes().as_slice())
+                .unwrap();
+            if location.file == shared {
+                shared_count += 1;
+            } else {
+                assert_eq!(location.file, format!("companions/{id}.safetensors"));
+            }
+        }
+        assert_eq!(shared_count, 1);
+    }
+
+    #[test]
+    fn collision_suffix_must_fit_the_whole_location_path() {
+        let id = PayloadId::of(b"weights");
+        let parent = format!("{}/", "a".repeat(100)).repeat(4);
+        for len in [447, 448, 512] {
+            let stem = "b".repeat(len - parent.len() - ".safetensors".len());
+            let file = format!("{parent}{stem}.safetensors");
+            let mut used = BTreeSet::from([file.clone()]);
+            let name = companion_name(&file, COMPANION_TENSOR, id, &mut used).unwrap();
+            if len == 447 {
+                assert_eq!(name, format!("{parent}{stem}-{id}.safetensors"));
+            } else {
+                assert_eq!(name, format!("companions/{id}.safetensors"));
+            }
+        }
+    }
+
+    #[test]
+    fn occupied_identity_companion_uses_a_distinct_path() {
+        let id = PayloadId::of(b"weights");
+        let file = format!("companions/{id}.safetensors");
+        let mut used = BTreeSet::from([file.clone()]);
+        assert_eq!(
+            companion_name(&file, COMPANION_TENSOR, id, &mut used).unwrap(),
+            format!("packed/{id}.safetensors")
+        );
+    }
+
     #[test]
     fn sharded_container_payloads_get_distinct_companions() {
         use crate::core::container::{self, Writer};
@@ -8091,6 +8632,7 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
         output.sync_all().unwrap();
+        drop(output);
         rewrite_primary(
             &directory,
             vec![
@@ -10653,6 +11195,161 @@ mod selection_tests {
     }
 
     #[test]
+    fn capture_streaming_payload_pipelined_handles_aligned_unaligned_and_hits() {
+        let (path, root) = scratch();
+
+        for (label, total_len) in [
+            ("aligned_8mib", 2 * STREAMING_CHUNK_BYTES),
+            ("unaligned_8mib_plus_3935", 2 * STREAMING_CHUNK_BYTES + 3935),
+        ] {
+            let body: Vec<u8> = (0usize..total_len)
+                .map(|i| (i.wrapping_mul(131).wrapping_add(i >> 8) & 0xff) as u8)
+                .collect();
+            let expected_id = PayloadId::of(&body);
+
+            // Feed mixed slices including one larger than STREAMING_CHUNK_BYTES.
+            let (first, first_len) = root
+                .capture_streaming_payload(|writer| {
+                    let mut pos = 0usize;
+                    let sizes = [17usize, 65_536, STREAMING_CHUNK_BYTES + 1234, 4096, 65_536];
+                    let mut idx = 0usize;
+                    while pos < body.len() {
+                        let step = sizes[idx % sizes.len()].min(body.len() - pos);
+                        writer.write_all(&body[pos..pos + step])?;
+                        pos += step;
+                        idx += 1;
+                    }
+                    assert_eq!(writer.length(), total_len as u64);
+                    Ok(())
+                })
+                .unwrap()
+                .expect(label);
+            assert_eq!(first.id(), expected_id, "{label}: digest mismatch");
+            assert_eq!(first_len, total_len as u64, "{label}: length mismatch");
+            assert_eq!(first.length(), total_len as u64, "{label}: slice length mismatch");
+
+            let mut stored = vec![0u8; total_len];
+            first.slice().read_at(0, &mut stored).unwrap();
+            assert_eq!(stored, body, "{label}: stored bytes mismatch");
+
+            #[cfg(unix)]
+            let first_inode = {
+                use std::os::unix::fs::MetadataExt;
+                fs::metadata(first.path()).unwrap().ino()
+            };
+
+            // Warm hit on multi-chunk stream returns the existing immutable inode.
+            let (second, second_len) = root
+                .capture_streaming_payload(|writer| writer.write_all(&body))
+                .unwrap()
+                .expect("warm hit");
+            assert_eq!(second.id(), expected_id);
+            assert_eq!(second_len, total_len as u64);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(fs::metadata(second.path()).unwrap().ino(), first_inode);
+            }
+            drop((first, second));
+        }
+
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn capture_streaming_payload_pipelined_error_cleans_up_threads_and_staging() {
+        let (path, root) = scratch();
+        let body = vec![0xab; 2 * STREAMING_CHUNK_BYTES + 123];
+        let err = match root.capture_streaming_payload(|writer| {
+            writer.write_all(&body)?;
+            Err("simulated mid-pipeline failure".into())
+        }) {
+            Err(error) => error,
+            Ok(_) => panic!("expected mid-pipeline failure"),
+        };
+        assert!(err.to_string().contains("simulated mid-pipeline failure"));
+        assert!(root.payload(PayloadId::of(&body)).unwrap().is_none());
+        let wrapped = path.join("staging/wrapped");
+        if wrapped.exists() {
+            assert_eq!(fs::read_dir(&wrapped).unwrap().count(), 0);
+        }
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn open_staged_payload_file_preserves_exclusive_create_and_handles_direct_io_flags() {
+        let (path, _root) = scratch();
+        let staged = path.join("exclusive-staged.bin");
+        let (file, direct) = open_staged_payload_file(&staged).expect("fresh exclusive create");
+        // Retrying on an existing path must still fail with AlreadyExists (O_CREAT | O_EXCL).
+        let duplicate = open_staged_payload_file(&staged).expect_err("duplicate must fail");
+        assert_eq!(duplicate.kind(), io::ErrorKind::AlreadyExists);
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
+            assert_eq!((flags & libc::O_DIRECT) != 0, direct);
+            if direct {
+                clear_direct_io(&file).expect("clear O_DIRECT");
+                let cleared = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+                assert!(cleared >= 0);
+                assert_eq!(cleared & libc::O_DIRECT, 0);
+            }
+            assert!(is_direct_io_unsupported(&io::Error::from_raw_os_error(libc::EINVAL)));
+            assert!(is_direct_io_unsupported(&io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
+            assert!(!is_direct_io_unsupported(&io::Error::from_raw_os_error(libc::ENOSPC)));
+        }
+        drop(file);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn streaming_writer_keeps_empty_and_exact_chunk_inline_and_aborts_on_writer_io_error() {
+        let (path, _root) = scratch();
+        // Exact STREAMING_CHUNK_BYTES stays inline (no pipeline threads spawned);
+        // zero-length stays unallocated.
+        let empty_path = path.join("empty.bin");
+        let (empty_file, empty_direct) = open_staged_payload_file(&empty_path).unwrap();
+        let empty_writer = StreamingPayloadWriter::new(empty_file, empty_direct);
+        assert!(empty_writer.current.is_none());
+        assert!(empty_writer.pipeline.is_none());
+        let (_f, _d, _id, len) = empty_writer.finish().unwrap();
+        assert_eq!(len, 0);
+
+        let exact_path = path.join("exact-4mib.bin");
+        let (exact_file, exact_direct) = open_staged_payload_file(&exact_path).unwrap();
+        let mut exact_writer = StreamingPayloadWriter::new(exact_file, exact_direct);
+        let exact_body = vec![0x3c; STREAMING_CHUNK_BYTES];
+        exact_writer.write_all(&exact_body).unwrap();
+        assert!(exact_writer.pipeline.is_none(), "exact 4 MiB payload must stay inline");
+        let (_f, _d, exact_id, exact_len) = exact_writer.finish().unwrap();
+        assert_eq!(exact_len, STREAMING_CHUNK_BYTES as u64);
+        assert_eq!(exact_id, PayloadId::of(&exact_body));
+
+        // Passing a read-only File forces a writer-thread I/O error (EBADF) on chunk 0,
+        // exercising write_failed early abort and clean thread join.
+        let ro_path = path.join("readonly.bin");
+        fs::write(&ro_path, b"seed").unwrap();
+        let ro_file = File::open(&ro_path).unwrap();
+        let mut failing_writer = StreamingPayloadWriter::new(ro_file, false);
+        let chunk = vec![0x5a; STREAMING_CHUNK_BYTES];
+        let mut observed_error = None;
+        for _ in 0..8 {
+            if let Err(error) = failing_writer.write_all(&chunk) {
+                observed_error = Some(error);
+                break;
+            }
+        }
+        if observed_error.is_none() {
+            observed_error = failing_writer.finish().err();
+        }
+        assert!(observed_error.is_some(), "writer-thread I/O failure must propagate");
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
     fn collect_reclaims_unleased_orbit_staging_and_preserves_leased() {
         let path = std::env::temp_dir().join(format!(
             "flare-cache-orbit-staging-gc-{}",
@@ -10715,6 +11412,99 @@ mod selection_tests {
         );
         drop(reacquired);
         drop(inherited);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocking_lock_retries_across_eintr() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::time::Duration;
+
+        static HANDLED: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn handle_usr2(_: libc::c_int) {
+            HANDLED.fetch_add(1, Ordering::Relaxed);
+        }
+
+        struct SigUsr2Guard {
+            previous: libc::sigaction,
+        }
+        impl Drop for SigUsr2Guard {
+            fn drop(&mut self) {
+                // SAFETY: Restores the signal disposition captured when installing the test handler.
+                unsafe {
+                    libc::sigaction(libc::SIGUSR2, &self.previous, std::ptr::null_mut());
+                }
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "flare-cache-lock-eintr-{}-{}",
+            std::process::id(),
+            TRANSACTION.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        let lock_file = path.join("entry.lock");
+
+        // Install a SIGUSR2 handler without SA_RESTART so delivering SIGUSR2 to a thread
+        // blocked in flock(2) interrupts it with EINTR.
+        let _sig_guard = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handle_usr2 as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            let mut previous: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(libc::SIGUSR2, &action, &mut previous), 0);
+            SigUsr2Guard { previous }
+        };
+
+        let holder = Lock::exclusive(&lock_file).unwrap();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let worker_done_for_thread = Arc::clone(&worker_done);
+        let worker_path = lock_file.clone();
+        let before = HANDLED.load(Ordering::Relaxed);
+        let worker = std::thread::spawn(move || {
+            // SAFETY: pthread_self returns the identifier of the calling thread.
+            let tid = unsafe { libc::pthread_self() };
+            tid_tx.send(tid).unwrap();
+            let result = Lock::exclusive(&worker_path);
+            worker_done_for_thread.store(true, Ordering::Release);
+            result
+        });
+
+        let tid = tid_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        // Deliver multiple SIGUSR2 signals while `holder` is held so at least one arrives
+        // while the worker is blocked in libc::flock(LOCK_EX).
+        let signal_until = std::time::Instant::now() + Duration::from_millis(120);
+        while HANDLED.load(Ordering::Relaxed) < before + 3
+            && std::time::Instant::now() < signal_until
+            && !worker_done.load(Ordering::Acquire)
+        {
+            // SAFETY: `tid` is still alive while `holder` keeps the exclusive lock held
+            // and `worker_done` is false.
+            let rc = unsafe { libc::pthread_kill(tid, libc::SIGUSR2) };
+            assert_eq!(rc, 0, "pthread_kill failed unexpectedly: {rc}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !worker_done.load(Ordering::Acquire),
+            "worker returned before holder released lock (likely failed on EINTR)"
+        );
+        assert!(
+            HANDLED.load(Ordering::Relaxed) > before,
+            "SIGUSR2 handler did not run"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        drop(holder);
+
+        let acquired = worker
+            .join()
+            .unwrap()
+            .expect("blocking Lock::exclusive must retry across EINTR");
+        drop(acquired);
         let _ = fs::remove_dir_all(path);
     }
 

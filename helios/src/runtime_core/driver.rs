@@ -178,6 +178,8 @@ pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x2;
 pub const CUDA_ERROR_INVALID_VALUE: c_int = 1;
 /// `CUDA_ERROR_OUT_OF_MEMORY`: device or unified-memory allocation failed.
 pub const CUDA_ERROR_OUT_OF_MEMORY: c_int = 2;
+/// `CUDA_ERROR_NO_DEVICE`: no CUDA-capable device is detected or visible.
+pub const CUDA_ERROR_NO_DEVICE: c_int = 100;
 /// `CUDA_ERROR_INVALID_CONTEXT`: context is invalid or incompatible with the operation.
 pub const CUDA_ERROR_INVALID_CONTEXT: c_int = 201;
 /// `CUDA_ERROR_INVALID_HANDLE`: resource or stream handle is invalid for the operation.
@@ -358,6 +360,7 @@ macro_rules! driver {
             pub(crate) memcpy_batch: Option<crate::cuda::MemcpyBatch>,
             /// `cuStreamGetGreenCtx`; `None` on drivers that do not export it.
             pub stream_get_green_ctx: Option<unsafe extern "C" fn(Handle, *mut Handle) -> c_int>,
+            pub(super) parameter_count: Option<unsafe extern "C" fn(Handle, *mut usize) -> c_int>,
             pub occupancy_max_potential_cluster_size:
                 Option<unsafe extern "C" fn(*mut c_int, Handle, *const LaunchConfig) -> c_int>,
             pub occupancy_max_active_clusters:
@@ -389,6 +392,10 @@ macro_rules! driver {
                         .get(b"cuStreamGetGreenCtx\0")
                         .ok()
                         .map(|symbol| *symbol);
+                    let parameter_count = library
+                        .get(b"cuFuncGetParamCount\0")
+                        .ok()
+                        .map(|symbol| *symbol);
                     let occupancy_max_potential_cluster_size = library
                         .get(b"cuOccupancyMaxPotentialClusterSize\0")
                         .ok()
@@ -403,6 +410,7 @@ macro_rules! driver {
                         stream_write_value64,
                         memcpy_batch,
                         stream_get_green_ctx,
+                        parameter_count,
                         occupancy_max_potential_cluster_size,
                         occupancy_max_active_clusters,
                         $($field,)*
@@ -430,6 +438,7 @@ driver! {
     context_set: "cuCtxSetCurrent"(Handle);
     context_pop: "cuCtxPopCurrent_v2"(*mut Handle);
     context_get: "cuCtxGetCurrent"(*mut Handle);
+    context_device: "cuCtxGetDevice"(*mut c_int);
     context_sync: "cuCtxSynchronize"();
     context_destroy: "cuCtxDestroy_v2"(Handle);
     ctx_get_stream_priority_range: "cuCtxGetStreamPriorityRange"(*mut c_int, *mut c_int);
@@ -457,6 +466,7 @@ driver! {
     upload_async: "cuMemcpyHtoDAsync_v2"(u64, *const c_void, usize, Handle);
     memcpy_async: "cuMemcpyAsync"(u64, u64, usize, Handle);
     upload_2d_async: "cuMemcpy2DAsync_v2"(*const Copy2D, Handle);
+    copy_dto_d: "cuMemcpyDtoD_v2"(u64, u64, usize);
     stream_create: "cuStreamCreate"(*mut Handle, c_uint);
     stream_create_with_priority: "cuStreamCreateWithPriority"(*mut Handle, c_uint, c_int);
     stream_wait_event: "cuStreamWaitEvent"(Handle, Handle, c_uint);
@@ -513,9 +523,49 @@ driver! {
 }
 
 impl Driver {
+    /// Check the number and sizes of the parameters before building graph nodes.
+    ///
+    /// # Safety
+    /// `function` must be loaded in the current CUDA context.
+    pub(super) unsafe fn check_parameters(&self, function: Handle, sizes: &[usize]) -> Result<()> {
+        use super::format::invalid;
+
+        let count_mismatch = || invalid("loaded kernel parameter count differs from core");
+        // SAFETY: The caller keeps the function live. Each query writes to
+        // local size_t values and retains no pointers.
+        unsafe {
+            if let Some(get_count) = self.parameter_count {
+                let mut count = 0;
+                self.check("cuFuncGetParamCount", get_count(function, &mut count))?;
+                if count != sizes.len() {
+                    return Err(count_mismatch());
+                }
+            }
+            for (index, expected) in sizes.iter().enumerate() {
+                let (mut offset, mut size) = (0, 0);
+                self.check(
+                    "cuFuncGetParamInfo",
+                    (self.parameter_info)(function, index, &mut offset, &mut size),
+                )?;
+                if size != *expected {
+                    return Err(invalid("loaded kernel parameter layout differs from core"));
+                }
+            }
+            if self.parameter_count.is_none() {
+                // Older drivers signal the end of the list with an invalid index.
+                let (mut offset, mut size) = (0, 0);
+                let status = (self.parameter_info)(function, sizes.len(), &mut offset, &mut size);
+                if status != CUDA_ERROR_INVALID_VALUE {
+                    self.check("cuFuncGetParamInfo", status)?;
+                    return Err(count_mismatch());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Enumerate visible devices in CUDA ordinal order without creating a context.
     pub fn visible_device_uuids(&self) -> Result<Vec<[u8; 16]>> {
-        const CUDA_ERROR_NO_DEVICE: c_int = 100;
         let mut count = 0;
         let mut uuids = Vec::new();
         // SAFETY: These calls use live entrypoints and valid output storage.
@@ -574,6 +624,82 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an NVIDIA GPU"]
+    fn cuda_parameter_validation_rejects_count_and_size_mismatches() {
+        let mut driver = Driver::load().unwrap();
+        // SAFETY: The context owns the module and stays current until its
+        // functions have been checked. This test submits no GPU work.
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device = 0;
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            let mut context = std::ptr::null_mut();
+            driver
+                .check(
+                    "cuCtxCreate_v2",
+                    (driver.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+            let ptx = c".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry example(.param .u64 a, .param .u32 b) { ret; }\n";
+            let mut module = std::ptr::null_mut();
+            driver
+                .check(
+                    "cuModuleLoadData",
+                    (driver.module_load)(&mut module, ptx.as_ptr().cast()),
+                )
+                .unwrap();
+            let mut function = std::ptr::null_mut();
+            driver
+                .check(
+                    "cuModuleGetFunction",
+                    (driver.function)(&mut function, module, c"example".as_ptr()),
+                )
+                .unwrap();
+            driver
+                .check("cuFuncLoad", (driver.function_load)(function))
+                .unwrap();
+            if driver.api_version().unwrap() >= 13_020 {
+                assert!(
+                    driver.parameter_count.is_some(),
+                    "missing cuFuncGetParamCount"
+                );
+            }
+            for query in [driver.parameter_count, None] {
+                driver.parameter_count = query;
+                driver.check_parameters(function, &[8, 4]).unwrap();
+                for sizes in [&[8][..], &[4, 8]] {
+                    assert!(matches!(
+                        driver.check_parameters(function, sizes),
+                        Err(crate::Error::Execution(ExecutionError::Manifest(_)))
+                    ));
+                }
+                let extra = driver.check_parameters(function, &[8, 4, 4]).unwrap_err();
+                if query.is_some() {
+                    assert!(matches!(
+                        extra,
+                        crate::Error::Execution(ExecutionError::Manifest(_))
+                    ));
+                } else {
+                    assert!(matches!(
+                        extra,
+                        crate::Error::Execution(ExecutionError::Driver(ref e))
+                            if e.operation == "cuFuncGetParamInfo"
+                                && e.code == CUDA_ERROR_INVALID_VALUE
+                    ));
+                }
+            }
+            driver
+                .check("cuModuleUnload", (driver.module_unload)(module))
+                .unwrap();
+            driver
+                .check("cuCtxDestroy_v2", (driver.context_destroy)(context))
+                .unwrap();
+        }
+    }
 
     #[test]
     fn dev_resource_layout_matches_cuda_abi() {

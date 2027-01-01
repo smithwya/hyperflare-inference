@@ -19,6 +19,7 @@ thread_local! {
 /// per-call heap churn.
 #[derive(Default)]
 pub(super) struct ProjectionScratch {
+    sweep: PageSweep,
     available: Vec<bool>,
     retiring_diff: Vec<i32>,
     retiring_snapshots: Vec<SnapshotId>,
@@ -82,6 +83,8 @@ pub(super) struct SnapshotQuotePool<'a> {
     backing: Vec<bool>,
     available_pages: usize,
     free_snapshots: BTreeSet<SnapshotId>,
+    /// Unreserved snapshots withheld by the balloon hole, including simulated releases.
+    parked_snapshots: usize,
     refs: Vec<u32>,
 }
 
@@ -157,7 +160,7 @@ impl<'a> SnapshotQuotePool<'a> {
             active_candidates,
             keep_pages,
             rows,
-            self.scheduler.writable_page_limit(),
+            self.scheduler.writable_page_id_end(),
         )?;
         Some(SnapshotQuote {
             witness: snapshots.clone(),
@@ -218,7 +221,7 @@ impl<'a> SnapshotQuotePool<'a> {
                         && *slot
                     {
                         *slot = false;
-                        if (page as usize) < self.scheduler.writable_page_limit() {
+                        if (page as usize) < self.scheduler.writable_page_id_end() {
                             self.available_pages -= 1;
                         }
                     }
@@ -230,29 +233,39 @@ impl<'a> SnapshotQuotePool<'a> {
 
     fn release_reusable(&mut self, reusable: crate::cache::ReclaimedResources) {
         // Eviction only ever returns pages, so the array and free count stay exact
-        // and no per-round rescan of `backing` is needed.
-        let writable_limit = self.scheduler.writable_page_limit();
+        // and no per-round rescan of `backing` is needed. Pages and snapshots that
+        // `release_snapshot` and `insert_free_page` would park in the balloon hole
+        // never become reusable.
+        let writable_end = self.scheduler.writable_page_id_end();
         for page in reusable.pages {
+            if self.scheduler.is_ballooned_page(page) {
+                continue;
+            }
             if let Some(slot) = self.backing.get_mut(page.0 as usize)
                 && !*slot
             {
                 *slot = true;
-                if (page.0 as usize) < writable_limit {
+                if (page.0 as usize) < writable_end {
                     self.available_pages += 1;
                 }
             }
         }
         for snapshot in reusable.snapshots {
-            self.free_snapshots.insert(snapshot);
+            if self.scheduler.snapshot_touches_balloon_hole(snapshot) {
+                self.parked_snapshots += 1;
+            } else {
+                self.free_snapshots.insert(snapshot);
+            }
             if let Some(range) = self.scheduler.snapshot_pages.get(snapshot.0 as usize) {
                 for page in range.clone() {
                     self.refs[page as usize] -= 1;
                     if self.refs[page as usize] == 0
+                        && !self.scheduler.is_ballooned_page(PageId(page))
                         && let Some(slot) = self.backing.get_mut(page as usize)
                         && !*slot
                     {
                         *slot = true;
-                        if (page as usize) < writable_limit {
+                        if (page as usize) < writable_end {
                             self.available_pages += 1;
                         }
                     }
@@ -293,38 +306,46 @@ impl<'a> SnapshotQuotePool<'a> {
                 return Some(quote);
             }
             check_now = true;
-            let page_pressure =
-                !scheduler.snapshot_pages.is_empty() && self.available_pages < keep_pages;
+            let page_pressure = self.available_pages < keep_pages
+                && (!scheduler.snapshot_pages.is_empty()
+                    || scheduler.has_shared_host_kv()
+                    || scheduler.balloon_hole_start < scheduler.balloon_hole_end);
             let (id, spent) = if page_pressure {
-                let has_prefix = match prefix_state {
-                    Some(has_prefix) => has_prefix,
-                    None => {
-                        let evictable_count = self
-                            .cache
-                            .evictable_snapshots(Some(rank), true, remaining_budget)
-                            .count();
-                        if evictable_count == 0 {
-                            return None;
+                let has_prefix = if scheduler.snapshot_pages.is_empty() {
+                    prefix_state = Some(false);
+                    false
+                } else {
+                    match prefix_state {
+                        Some(has_prefix) => has_prefix,
+                        None => {
+                            let evictable_count = self
+                                .cache
+                                .evictable_snapshots(Some(rank), true, remaining_budget)
+                                .count();
+                            if evictable_count == 0 {
+                                return None;
+                            }
+                            let total_owned = (scheduler.limits.snapshots as usize)
+                                .saturating_sub(self.free_snapshots.len())
+                                .saturating_sub(self.parked_snapshots);
+                            let built = fill_freeable_page_prefix(
+                                &mut scratch,
+                                &scheduler.snapshot_pages,
+                                &self.refs,
+                                total_owned,
+                                evictable_count,
+                                self.cache
+                                    .evictable_snapshots(Some(rank), true, remaining_budget),
+                                0,
+                                std::iter::empty(),
+                            );
+                            prefix_state = Some(built);
+                            built
                         }
-                        let total_owned = (scheduler.limits.snapshots as usize)
-                            .saturating_sub(self.free_snapshots.len());
-                        let built = fill_freeable_page_prefix(
-                            &mut scratch,
-                            &scheduler.snapshot_pages,
-                            &self.refs,
-                            total_owned,
-                            evictable_count,
-                            self.cache
-                                .evictable_snapshots(Some(rank), true, remaining_budget),
-                            0,
-                            std::iter::empty(),
-                        );
-                        prefix_state = Some(built);
-                        built
                     }
                 };
                 let freeable_prefix = has_prefix.then_some(scratch.as_slice());
-                let writable_page_limit = scheduler.writable_page_limit() as u32;
+                let writable = scheduler.writable_page_ids();
                 self.cache.eviction_candidate_with_priority(
                     Some(rank),
                     true,
@@ -334,7 +355,7 @@ impl<'a> SnapshotQuotePool<'a> {
                             &self.cache,
                             &scheduler.snapshot_pages,
                             freeable_prefix,
-                            writable_page_limit,
+                            writable,
                             node,
                             role_preserving,
                             spends_protected_budget,
@@ -628,28 +649,300 @@ fn fill_freeable_page_prefix(
     true
 }
 
-/// Pages below `writable_page_limit` that evicting `snapshot`'s owner frees from its alias
-/// span. Alias pages at or above the limit lie in the read-only host tier under shared
-/// host-VMM backing and free no writable page.
+/// Page IDs whose release returns a writable page to `free_pages`: below
+/// `RequestScheduler::writable_page_id_end` (pages at or above it lie in the read-only host tier
+/// under shared host-VMM backing) and outside the balloon hole `[hole_start, hole_end)`, whose
+/// released pages are parked instead.
+#[derive(Clone, Copy)]
+struct WritablePageIds {
+    end: u32,
+    hole_start: u32,
+    hole_end: u32,
+}
+
+impl WritablePageIds {
+    fn is_unrestricted(self, total_pages: u32) -> bool {
+        self.end >= total_pages && self.hole_start >= self.hole_end
+    }
+
+    fn contains(self, page: PageId) -> bool {
+        page.0 < self.end && !(self.hole_start <= page.0 && page.0 < self.hole_end)
+    }
+
+    /// Pages of `range` in this set, restricted to pages `prefix` marks freeable when given.
+    fn count(self, range: &std::ops::Range<u32>, prefix: Option<&[i32]>) -> usize {
+        let span = |start: u32, end: u32| match prefix {
+            Some(prefix) => (prefix[end as usize] - prefix[start as usize]).max(0) as usize,
+            None => (end - start) as usize,
+        };
+        let start = range.start.min(self.end);
+        let end = range.end.min(self.end).max(start);
+        let hole_start = self.hole_start.clamp(start, end);
+        let hole_end = self.hole_end.clamp(hole_start, end);
+        span(start, end) - span(hole_start, hole_end)
+    }
+}
+
+/// Writable pages that evicting `snapshot`'s owner frees from its alias span.
 fn freeable_snapshot_pages_for(
     snapshot_pages: &[std::ops::Range<u32>],
     freeable_prefix: Option<&[i32]>,
-    writable_page_limit: u32,
+    writable: WritablePageIds,
     snapshot: SnapshotId,
 ) -> usize {
     snapshot_pages
         .get(snapshot.0 as usize)
-        .map_or(0usize, |range| {
-            let start = range.start.min(writable_page_limit);
-            let end = range.end.min(writable_page_limit);
-            if start >= end {
+        .map_or(0usize, |range| writable.count(range, freeable_prefix))
+}
+
+type Owner = (u128, RetentionRank, CheckpointId);
+
+#[derive(Clone, Copy)]
+struct PageSpan {
+    owner: Option<Owner>,
+    end: u32,
+    clock: u128,
+    miss: u128,
+    direct: usize,
+}
+
+/// Intervals where removing all owners loses this checkpoint's work or
+/// releases its tail. A compaction can lose a role while retaining the tail.
+#[derive(Clone, Default)]
+struct ChainEffects {
+    lost: std::ops::Range<u32>,
+    released: std::ops::Range<u32>,
+}
+
+/// Reuse storage between retirements. All positions are writable page boundaries.
+#[derive(Default)]
+struct PageSweep {
+    spans: Vec<PageSpan>,
+    edges: Vec<(u32, bool, usize)>,
+    effects: Vec<ChainEffects>,
+    first: std::collections::BinaryHeap<std::cmp::Reverse<(Owner, u32)>>,
+    clocks: std::collections::BinaryHeap<(u128, u32)>,
+    latest: Vec<(u32, usize, usize)>,
+}
+
+impl PageSweep {
+    fn add(&mut self, start: u32, span: PageSpan) {
+        if start < span.end {
+            let index = self.spans.len();
+            self.edges.push((start, true, index));
+            self.edges.push((span.end, false, index));
+        }
+        self.spans.push(span);
+    }
+
+    /// The caller commits one retirement and rechecks the remaining demand.
+    fn victim(
+        &mut self,
+        cache: &PrefixCheckpointCache,
+        ranges: &[std::ops::Range<u32>],
+        freeable: Option<&[i32]>,
+        writable: WritablePageIds,
+        need: usize,
+    ) -> Option<CheckpointId> {
+        debug_assert!(need > 0);
+        let limit = writable.end;
+        let unrestricted = writable.is_unrestricted(cache.page_capacity());
+        self.spans.clear();
+        self.edges.clear();
+        self.first.clear();
+        self.clocks.clear();
+        self.latest.clear();
+        self.effects.clear();
+        self.effects
+            .resize_with(ranges.len(), ChainEffects::default);
+        for (node, clock, miss, preserves) in cache.page_owners() {
+            let index = node.snapshot().0 as usize;
+            let range = ranges.get(index)?;
+            let start = range.start.min(limit);
+            let end = range.end.min(limit);
+            let price = if preserves || miss == 0 {
                 0
-            } else if let Some(prefix) = freeable_prefix {
-                (prefix[end as usize] - prefix[start as usize]).max(0) as usize
             } else {
-                (end - start) as usize
+                clock.saturating_add(miss)
+            };
+            let tails = || {
+                if unrestricted {
+                    node.tail_pages().len()
+                } else {
+                    node.tail_pages()
+                        .iter()
+                        .filter(|&&page| writable.contains(page))
+                        .take(need)
+                        .count()
+                }
+            };
+            self.add(
+                start,
+                PageSpan {
+                    owner: Some((price, node.retention_rank(), node.id())),
+                    end,
+                    clock,
+                    miss: if preserves { 0 } else { miss },
+                    direct: if node.child_count() == 0 { tails() } else { 0 },
+                },
+            );
+            let mut lost = start..end;
+            let mut released = start..end;
+            if let Some(id) = node.only_child() {
+                // A surviving heir inherits the tail even if compaction loses
+                // the parent's role. Ineligible descendants have empty intervals.
+                let child = cache.checkpoint(id).ok()?;
+                let heir = &self.effects[child.snapshot().0 as usize];
+                released = start.max(heir.released.start)..end.min(heir.released.end);
+                if preserves {
+                    lost = start.max(heir.lost.start)..end.min(heir.lost.end);
+                }
+                let direct = if released.is_empty() { 0 } else { tails() };
+                let combined = preserves && lost == released;
+                if preserves && !lost.is_empty() {
+                    self.add(
+                        lost.start,
+                        PageSpan {
+                            owner: None,
+                            end: lost.end,
+                            clock,
+                            miss,
+                            direct: if combined { direct } else { 0 },
+                        },
+                    );
+                }
+                if direct > 0 && !combined {
+                    self.add(
+                        released.start,
+                        PageSpan {
+                            owner: None,
+                            end: released.end,
+                            clock: 0,
+                            miss: 0,
+                            direct,
+                        },
+                    );
+                }
             }
-        })
+            self.effects[index] = ChainEffects { lost, released };
+        }
+        self.edges.sort_unstable();
+        // The fallback's prefix excludes non-evictable owners and treats
+        // pending retirements as released. Count private pages once across
+        // disjoint intervals, even when many spans cover the same page.
+        let pages = |a: u32, b: u32| writable.count(&(a..b), freeable);
+        let (mut count, mut sole) = (0usize, 0usize);
+        let mut shared = false;
+        for pair in self.edges.windows(2) {
+            let (start, enter, index) = pair[0];
+            if self.spans[index].owner.is_some() {
+                if enter {
+                    count += 1;
+                } else {
+                    count -= 1;
+                }
+                // Matching entry/exit indices cancel. With one active owner
+                // the remaining index identifies its span.
+                sole ^= index;
+            }
+            let n = pages(start, pair[1].0);
+            if count == 1 {
+                self.spans[sole].direct += n;
+            } else if count > 1 && n > 0 {
+                shared = true;
+            }
+        }
+        if !shared {
+            return None;
+        }
+        let mut best: Option<(u128, u128, usize, Owner)> = None;
+        let mut consider = |clock: u128, miss: u128, pages: usize, owners: usize, first: Owner| {
+            let useful = pages.min(need) as u128;
+            // The per-page clock bounds the price. Ties still need the full key.
+            if useful == 0 || best.is_some_and(|(price, ..)| clock > price) {
+                return;
+            }
+            let whole = clock.saturating_add(miss / useful);
+            if best.is_some_and(|(price, ..)| whole > price) {
+                return;
+            }
+            let fraction = ((miss % useful) << 64) / useful;
+            let key = (whole, fraction, owners, first);
+            if best.is_none_or(|old| key < old) {
+                best = Some(key);
+            }
+        };
+        for span in &self.spans {
+            if let Some(first) = span.owner {
+                consider(
+                    if span.miss == 0 { 0 } else { span.clock },
+                    span.miss,
+                    span.direct,
+                    1,
+                    first,
+                );
+            }
+        }
+        let (mut cost, mut immediate, mut active) = (0u128, 0usize, 0usize);
+        for pair in self.edges.windows(2) {
+            let (start, enter, index) = pair[0];
+            let span = &self.spans[index];
+            if enter {
+                if let Some(key) = span.owner {
+                    active += 1;
+                    self.first.push(std::cmp::Reverse((key, span.end)));
+                    self.latest.push((span.end, active, 0));
+                }
+                if span.miss > 0 && span.clock > 0 {
+                    self.clocks.push((span.clock, span.end));
+                }
+                cost += span.miss;
+                immediate += span.direct;
+            } else {
+                active -= usize::from(span.owner.is_some());
+                cost -= span.miss;
+                immediate -= span.direct;
+            }
+            let end = pair[1].0;
+            if start == end || active < 2 {
+                continue;
+            }
+            let n = pages(start, end);
+            if n == 0 {
+                continue;
+            }
+            // Nested spans can split a group. While the latest owner is
+            // unchanged, earlier owners can only leave.
+            while self
+                .latest
+                .last()
+                .is_some_and(|&(until, ..)| until <= start)
+            {
+                self.latest.pop();
+            }
+            let (_, count, total) = self.latest.last_mut()?;
+            if *count != active {
+                *count = active;
+                *total = 0;
+            }
+            *total += n;
+            while self.first.peek().is_some_and(|entry| entry.0.1 <= start) {
+                self.first.pop();
+            }
+            while self.clocks.peek().is_some_and(|&(_, until)| until <= start) {
+                self.clocks.pop();
+            }
+            let clock = self.clocks.peek().map_or(0, |&(clock, _)| clock);
+            consider(
+                clock,
+                cost,
+                immediate + *total,
+                active,
+                self.first.peek()?.0.0,
+            );
+        }
+        best.map(|(_, _, _, (_, _, id))| id)
+    }
 }
 
 /// Under page pressure, prefer victims that can release at least one usable KV page
@@ -657,33 +950,41 @@ fn freeable_snapshot_pages_for(
 /// over rows whose entire backing span is blocked by non-evictable owners. Among
 /// candidates with equal page-release potential, preserve zero-budget-cost preference
 /// for optional Endpoint captures, then order by GDSF priority using the exact
-/// freeable snapshot-page count. Only tail and snapshot-alias pages below
-/// `writable_page_limit` count as releasable, so under shared host-VMM backing a victim
-/// holding device VRAM pages is evicted before one whose pages lie entirely in the
-/// read-only host tier.
+/// freeable snapshot-page count. Only tail and snapshot-alias pages in `writable` count as
+/// releasable, so under shared host-VMM backing a victim holding device VRAM pages is evicted
+/// before one whose pages lie entirely in the read-only host tier, and pages a balloon shrink
+/// would park free nothing.
 fn page_pressure_victim_priority(
     cache: &crate::cache::PrefixCheckpointCache,
     snapshot_pages: &[std::ops::Range<u32>],
     freeable_prefix: Option<&[i32]>,
-    writable_page_limit: u32,
+    writable: WritablePageIds,
     node: &crate::cache::Checkpoint,
     role_preserving_compaction: bool,
     spends_protected_budget: bool,
 ) -> (bool, bool, u128) {
-    let freeable_snap = freeable_snapshot_pages_for(
-        snapshot_pages,
-        freeable_prefix,
-        writable_page_limit,
-        node.snapshot(),
-    );
-    let can_free_page = (node.child_count() == 0
-        && node.tail_pages().iter().any(|p| p.0 < writable_page_limit))
-        || freeable_snap > 0;
+    let freeable_snap =
+        freeable_snapshot_pages_for(snapshot_pages, freeable_prefix, writable, node.snapshot());
+    let can_free_page = freeable_snap > 0
+        || (node.child_count() == 0
+            && if writable.is_unrestricted(cache.page_capacity()) {
+                !node.tail_pages().is_empty()
+            } else {
+                node.tail_pages().iter().any(|&p| writable.contains(p))
+            });
     let priority = cache.gdsf_priority(node, role_preserving_compaction, Some(freeable_snap));
     (!can_free_page, spends_protected_budget, priority)
 }
 
 impl RequestScheduler {
+    fn writable_page_ids(&self) -> WritablePageIds {
+        WritablePageIds {
+            end: self.writable_page_id_end() as u32,
+            hole_start: self.balloon_hole_start,
+            hole_end: self.balloon_hole_end,
+        }
+    }
+
     pub fn share_snapshot_pages(&mut self, ranges: &[std::ops::Range<u32>]) -> Result<()> {
         if self.submitted != Fence(0)
             || self.slots.iter().any(|s| s.request.is_some())
@@ -698,6 +999,7 @@ impl RequestScheduler {
             );
         }
         self.snapshot_pages = ranges.to_vec();
+        self.rebalance_ballooned_snapshots();
         Ok(())
     }
 
@@ -710,20 +1012,24 @@ impl RequestScheduler {
             &self.free_snapshots,
             keep_pages,
             1,
-            self.writable_page_limit(),
+            self.writable_page_id_end(),
         )
         .and_then(|ids| ids.first().copied())
     }
 
     pub(super) fn reserve_snapshot_id(&mut self, id: SnapshotId) {
         assert!(self.free_snapshots.remove(&id));
+        let limit = self.writable_page_id_end();
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
             for page in range.clone() {
                 self.remove_free_page(PageId(page));
-                if self.page_snapshot_refs[page as usize] == 0 {
+                let count = &mut self.page_snapshot_refs[page as usize];
+                if *count == 0 {
                     self.stats.snapshot_backing_pages += 1;
+                } else if *count == 1 && (page as usize) < limit {
+                    self.shared_writable_snapshot_pages += 1;
                 }
-                self.page_snapshot_refs[page as usize] += 1;
+                *count += 1;
             }
         }
     }
@@ -777,6 +1083,7 @@ impl RequestScheduler {
             backing: self.free_backing(),
             available_pages: self.free_writable_page_count(),
             free_snapshots: self.free_snapshots.clone(),
+            parked_snapshots: self.ballooned_snapshots.len(),
             refs: self.page_snapshot_refs.clone(),
         }
     }
@@ -848,7 +1155,7 @@ impl RequestScheduler {
                 initial_active,
                 keep_pages,
                 rows,
-                self.writable_page_limit(),
+                self.writable_page_id_end(),
             )
         {
             return Some(SnapshotQuote {
@@ -867,6 +1174,7 @@ impl RequestScheduler {
             backing,
             available_pages,
             free_snapshots: self.free_snapshots.clone(),
+            parked_snapshots: self.ballooned_snapshots.len(),
             refs: self.page_snapshot_refs.clone(),
         };
         #[cfg(test)]
@@ -982,7 +1290,7 @@ impl RequestScheduler {
 
     /// Populate `scratch` with pages free now or once every retired owner and `extra`
     /// reaches its fence, together with the snapshots those owners release. Returns the
-    /// exact count of `true` entries in `scratch.available`.
+    /// number of writable pages in that projection.
     fn fill_pending_backing(&self, extra: &Reclaimable, scratch: &mut ProjectionScratch) -> usize {
         let num_pages = self.limits.pages as usize;
         scratch.available.clear();
@@ -997,9 +1305,10 @@ impl RequestScheduler {
             scratch.available[page.0 as usize] = true;
         }
         let mut available_pages = self.free_pages.len();
+        // Pages released inside the balloon hole are parked, never reusable.
         for &page in &extra.pages {
             let slot = &mut scratch.available[page.0 as usize];
-            if !*slot {
+            if !*slot && !self.is_ballooned_page(page) {
                 *slot = true;
                 available_pages += 1;
             }
@@ -1007,7 +1316,7 @@ impl RequestScheduler {
         for retirement in self.cache.pending_retirement() {
             for &page in &retirement.pages {
                 let slot = &mut scratch.available[page.0 as usize];
-                if !*slot {
+                if !*slot && !self.is_ballooned_page(page) {
                     *slot = true;
                     available_pages += 1;
                 }
@@ -1017,7 +1326,7 @@ impl RequestScheduler {
         for retirement in &self.retired {
             for &page in &retirement.pages {
                 let slot = &mut scratch.available[page.0 as usize];
-                if !*slot {
+                if !*slot && !self.is_ballooned_page(page) {
                     *slot = true;
                     available_pages += 1;
                 }
@@ -1056,46 +1365,62 @@ impl RequestScheduler {
                 }
             }
             let mut retiring_refs = 0i32;
-            for ((&diff, &total_refs), slot) in scratch.retiring_diff[..num_pages]
+            for (page, ((&diff, &total_refs), slot)) in scratch.retiring_diff[..num_pages]
                 .iter()
                 .zip(&self.page_snapshot_refs)
                 .zip(&mut scratch.available)
+                .enumerate()
             {
                 retiring_refs += diff;
                 debug_assert!(
                     retiring_refs >= 0 && retiring_refs as u32 <= total_refs,
                     "retiring_refs ({retiring_refs}) must stay within page_snapshot_refs ({total_refs})"
                 );
-                if retiring_refs > 0 && retiring_refs as u32 == total_refs && !*slot {
+                if retiring_refs > 0
+                    && retiring_refs as u32 == total_refs
+                    && !*slot
+                    && !self.is_ballooned_page(PageId(page as u32))
+                {
                     *slot = true;
                     available_pages += 1;
                 }
             }
+            // A retiring snapshot touching the balloon hole is parked on release rather than
+            // freed, so it is no candidate. Free snapshots never touch the hole either, so no
+            // candidate range covers a hole page that stays unavailable with live refs.
+            scratch
+                .retiring_snapshots
+                .retain(|&id| !self.snapshot_touches_balloon_hole(id));
         }
 
-        available_pages
+        let writable_available = if self.has_shared_host_kv() {
+            let limit = self.writable_page_id_end().min(scratch.available.len());
+            scratch.available[..limit].iter().filter(|&&b| b).count()
+        } else {
+            available_pages
+        };
+        writable_available
     }
 
     /// Project free backing after every already-retired owner reaches its fence.
     pub(super) fn pending_page_count(&self) -> usize {
-        if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
-            return self.free_writable_page_count();
-        }
-        let mut scratch = self.projection_scratch.borrow_mut();
-        let total = self.fill_pending_backing(&Reclaimable::default(), &mut scratch);
-        if self.has_shared_host_kv() {
-            let limit = self.writable_page_limit().min(scratch.available.len());
-            scratch.available[..limit].iter().filter(|&&b| b).count()
-        } else {
-            total
-        }
+        self.pending_capacity(0, 0).0
     }
 
     pub(super) fn pending_resources(&self, pages: usize, snapshots: usize) -> bool {
+        self.pending_capacity(pages, snapshots).1
+    }
+
+    /// Project writable pages and whether waiting for retirements satisfies
+    /// the joint page and snapshot demand, using a single backing scan.
+    pub(super) fn pending_capacity(&self, pages: usize, snapshots: usize) -> (usize, bool) {
         if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
-            return false;
+            return (self.free_writable_page_count(), false);
         }
-        self.projected_fits_after(&Reclaimable::default(), pages, snapshots)
+        let mut scratch = self.projection_scratch.borrow_mut();
+        let available = self.fill_pending_backing(&Reclaimable::default(), &mut scratch);
+        let fits = self.projected_fits_from_scratch(&mut scratch, available, pages, snapshots);
+        (available, fits)
     }
 
     /// Whether `pages` writable pages and `snapshots` snapshot ids are obtainable once eviction
@@ -1114,7 +1439,8 @@ impl RequestScheduler {
         pages: usize,
         snapshots: usize,
     ) -> bool {
-        let writable_limit = self.writable_page_limit();
+        let writable = self.writable_page_ids();
+        let unrestricted = writable.is_unrestricted(self.limits.pages);
         let count_snapshots = self.snapshot_pages.is_empty();
         let mut found_pages = self.free_writable_page_count();
         let mut found_snapshots = self.free_snapshots.len();
@@ -1133,10 +1459,11 @@ impl RequestScheduler {
                 }
                 ReclaimStep::Pages(released) => {
                     released_runs.push(released);
-                    found_pages += released
-                        .iter()
-                        .filter(|page| (page.0 as usize) < writable_limit)
-                        .count();
+                    if unrestricted {
+                        found_pages += released.len();
+                    } else {
+                        found_pages += released.iter().filter(|&&page| writable.contains(page)).count();
+                    }
                 }
             }
             if found_pages >= pages
@@ -1185,13 +1512,7 @@ impl RequestScheduler {
             }
         }
         let mut scratch = self.projection_scratch.borrow_mut();
-        let available_pages = self.fill_pending_backing(extra, &mut scratch);
-        let writable_available = if self.has_shared_host_kv() {
-            let limit = self.writable_page_limit().min(scratch.available.len());
-            scratch.available[..limit].iter().filter(|&&b| b).count()
-        } else {
-            available_pages
-        };
+        let writable_available = self.fill_pending_backing(extra, &mut scratch);
         self.projected_fits_from_scratch(&mut scratch, writable_available, pages, snapshots)
     }
 
@@ -1251,11 +1572,11 @@ impl RequestScheduler {
                 }
                 let mut free_in_range = 0usize;
                 let mut rejected = false;
-                let writable_limit = self.writable_page_limit();
+                let writable_end = self.writable_page_id_end();
                 for page in start..end {
                     direct_budget -= 1;
                     if scratch.available[page] {
-                        if page < writable_limit {
+                        if page < writable_end {
                             free_in_range += 1;
                             if free_in_range > budget {
                                 rejected = true;
@@ -1279,7 +1600,7 @@ impl RequestScheduler {
             fill_projection_prefixes(
                 &scratch.available,
                 &self.page_snapshot_refs,
-                self.writable_page_limit(),
+                self.writable_page_id_end(),
                 &mut scratch.free_prefix,
                 &mut scratch.blocked_prefix,
             );
@@ -1314,7 +1635,7 @@ impl RequestScheduler {
             &candidates,
             pages,
             snapshots,
-            self.writable_page_limit(),
+            self.writable_page_id_end(),
         )
         .is_some()
     }
@@ -1350,7 +1671,11 @@ impl RequestScheduler {
         backing_pressure: bool,
         prefix_state: &mut Option<bool>,
     ) -> EvictionReport {
-        let page_pressure = !self.snapshot_pages.is_empty() && need_pages > 0 && backing_pressure;
+        let page_pressure = need_pages > 0
+            && backing_pressure
+            && (!self.snapshot_pages.is_empty()
+                || self.has_shared_host_kv()
+                || self.balloon_hole_start < self.balloon_hole_end);
         if !page_pressure {
             *prefix_state = None;
             return self.evict(EvictionTarget {
@@ -1358,69 +1683,88 @@ impl RequestScheduler {
                 snapshots: need_snapshots,
             });
         }
-        let has_prefix = match *prefix_state {
-            Some(has_prefix) => has_prefix,
-            None => {
-                let evictable_count = self.cache.evictable_snapshots(None, false, None).count();
-                if evictable_count == 0 {
-                    return EvictionReport::default();
-                }
-                let retiring: BTreeSet<SnapshotId> =
-                    if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
-                        BTreeSet::new()
-                    } else {
-                        self.cache
-                            .pending_retirement()
+        let has_prefix = if self.snapshot_pages.is_empty() {
+            *prefix_state = Some(false);
+            false
+        } else {
+            match *prefix_state {
+                Some(has_prefix) => has_prefix,
+                None => {
+                    let evictable_count =
+                        self.cache.evictable_snapshots(None, false, None).count();
+                    if evictable_count == 0 {
+                        return EvictionReport::default();
+                    }
+                    let retiring = &mut self.projection_scratch.get_mut().retiring_snapshots;
+                    retiring.clear();
+                    retiring.extend(self.cache.pending_retirement().iter().map(|r| r.snapshot));
+                    retiring.extend(
+                        self.retired
                             .iter()
-                            .map(|retirement| retirement.snapshot)
-                            .chain(self.retired.iter().flat_map(|retirement| {
-                                retirement.snapshots.iter().flatten().copied()
-                            }))
-                            .collect()
-                    };
-                let total_owned =
-                    (self.limits.snapshots as usize).saturating_sub(self.free_snapshots.len());
-                let scratch = self.freeable_prefix_scratch.get_mut();
-                let built = fill_freeable_page_prefix(
-                    scratch,
-                    &self.snapshot_pages,
-                    &self.page_snapshot_refs,
-                    total_owned,
-                    evictable_count,
-                    self.cache.evictable_snapshots(None, false, None),
-                    retiring.len(),
-                    retiring.iter().copied(),
-                );
-                *prefix_state = Some(built);
-                built
+                            .flat_map(|r| r.snapshots.iter().flatten().copied()),
+                    );
+                    retiring.sort_unstable();
+                    retiring.dedup();
+                    let total_owned = (self.limits.snapshots as usize)
+                        .saturating_sub(self.free_snapshots.len())
+                        .saturating_sub(self.ballooned_snapshots.len());
+                    let scratch = self.freeable_prefix_scratch.get_mut();
+                    let built = fill_freeable_page_prefix(
+                        scratch,
+                        &self.snapshot_pages,
+                        &self.page_snapshot_refs,
+                        total_owned,
+                        evictable_count,
+                        self.cache.evictable_snapshots(None, false, None),
+                        retiring.len(),
+                        retiring.iter().copied(),
+                    );
+                    *prefix_state = Some(built);
+                    built
+                }
             }
         };
-        let writable_page_limit = self.writable_page_limit() as u32;
+        let writable = self.writable_page_ids();
         let freeable_prefix =
             has_prefix.then_some(self.freeable_prefix_scratch.get_mut().as_slice());
-        let Some((id, _)) = self.cache.eviction_candidate_with_priority(
-            None,
-            false,
-            None,
-            |node, role_preserving, spends_protected_budget| {
-                page_pressure_victim_priority(
-                    &self.cache,
-                    &self.snapshot_pages,
-                    freeable_prefix,
-                    writable_page_limit,
-                    node,
-                    role_preserving,
-                    spends_protected_budget,
+        let grouped = if self.shared_writable_snapshot_pages > 0 {
+            self.projection_scratch.get_mut().sweep.victim(
+                &self.cache,
+                &self.snapshot_pages,
+                freeable_prefix,
+                writable,
+                need_pages,
+            )
+        } else {
+            None
+        };
+        let Some(id) = grouped.or_else(|| {
+            self.cache
+                .eviction_candidate_with_priority(
+                    None,
+                    false,
+                    None,
+                    |node, role_preserving, spends_protected_budget| {
+                        page_pressure_victim_priority(
+                            &self.cache,
+                            &self.snapshot_pages,
+                            freeable_prefix,
+                            writable,
+                            node,
+                            role_preserving,
+                            spends_protected_budget,
+                        )
+                    },
                 )
-            },
-        ) else {
+                .map(|(id, _)| id)
+        }) else {
             return EvictionReport::default();
         };
         let freeable_snap = self.cache.checkpoint(id).ok().map(|node| {
             freeable_snapshot_pages_for(
                 &self.snapshot_pages,
                 freeable_prefix,
-                writable_page_limit,
+                writable,
                 node.snapshot(),
             )
         });
@@ -1447,8 +1791,16 @@ impl RequestScheduler {
         report
     }
 
+    /// Returns `id` to `free_snapshots`, or withholds it in `ballooned_snapshots` when its alias
+    /// range intersects the balloon hole so no request can reserve a row that may be unmapped.
     pub(super) fn release_snapshot(&mut self, id: SnapshotId) {
-        assert!(self.free_snapshots.insert(id), "snapshot released twice");
+        let released = if self.snapshot_touches_balloon_hole(id) {
+            !self.free_snapshots.contains(&id) && self.ballooned_snapshots.insert(id)
+        } else {
+            !self.ballooned_snapshots.contains(&id) && self.free_snapshots.insert(id)
+        };
+        assert!(released, "snapshot released twice");
+        let limit = self.writable_page_id_end();
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
             for page in range.clone() {
                 let count = &mut self.page_snapshot_refs[page as usize];
@@ -1456,6 +1808,8 @@ impl RequestScheduler {
                 if *count == 0 {
                     self.stats.snapshot_backing_pages -= 1;
                     assert!(self.insert_free_page(PageId(page)));
+                } else if *count == 1 && (page as usize) < limit {
+                    self.shared_writable_snapshot_pages -= 1;
                 }
             }
         }
@@ -2827,10 +3181,7 @@ mod tests {
             let mut ids = Vec::new();
             for (index, fill) in [(0usize, 10u32), (1, 20), (2, 30)] {
                 let history = history_fill(fill, 128);
-                let pages = vec![
-                    s.free_pages.pop_first().unwrap(),
-                    s.free_pages.pop_first().unwrap(),
-                ];
+                let pages = vec![s.pop_free_page().unwrap(), s.pop_free_page().unwrap()];
                 let snapshot = s.reserve_snapshot(0).unwrap();
                 let epoch = s.cache.new_use_epoch().unwrap();
                 let id = publish_at(
@@ -2893,10 +3244,7 @@ mod tests {
         let mut ids = Vec::new();
         for (index, fill) in [(0usize, 11u32), (1, 22), (2, 33)] {
             let history = history_fill(fill, 128);
-            let pages = vec![
-                s.free_pages.pop_first().unwrap(),
-                s.free_pages.pop_first().unwrap(),
-            ];
+            let pages = vec![s.pop_free_page().unwrap(), s.pop_free_page().unwrap()];
             let snapshot = s.reserve_snapshot(0).unwrap();
             let epoch = s.cache.new_use_epoch().unwrap();
             let id = publish_at(
@@ -2940,7 +3288,7 @@ mod tests {
         let row1 = s.reserve_snapshot(0).unwrap();
         assert_eq!(row1, SnapshotId(0));
         let history = history_fill(7, 64);
-        let tail_page = s.free_pages.pop_first().unwrap();
+        let tail_page = s.pop_free_page().unwrap();
         let cached = publish_at(
             &mut s,
             &history,
@@ -2970,6 +3318,65 @@ mod tests {
         assert_eq!(s.stats().checkpoint_skip_storage, 1);
         assert!(s.take_evictions().is_empty());
         assert!(s.cache.checkpoint(cached).is_ok());
+    }
+
+    #[test]
+    fn page_pressure_and_reclaim_agree_on_writable_leaf_pages() {
+        for with_snapshot_pages in [false, true] {
+            for (shared, hole) in [(false, false), (true, false), (false, true)] {
+                let mut s = super::super::tests::scheduler(2, 8, 4);
+                if with_snapshot_pages {
+                    s.share_snapshot_pages(&[0..0, 0..0, 0..0, 0..0]).unwrap();
+                }
+                let mut publish = |id, page| {
+                    s.reserve_snapshot_id(SnapshotId(id));
+                    assert!(s.remove_free_page(PageId(page)));
+                    publish_at(
+                        &mut s,
+                        &history_fill(id, 64),
+                        None,
+                        64,
+                        vec![PageId(page)],
+                        SnapshotId(id),
+                        RetentionRole::Endpoint,
+                        u64::from(id) + 1,
+                    )
+                };
+                let cold = publish(0, 6);
+                let hot = publish(1, 1);
+                if shared {
+                    s.set_device_pages(4);
+                    s.set_shared_host_kv(true);
+                } else if hole {
+                    s.begin_balloon_shrink_range(4, 8).unwrap();
+                }
+                let restricted = shared || hole;
+                let free = s.free_writable_page_count();
+                assert_eq!(s.reclaim_fits(None, free + 2, 0), !restricted);
+                let quote = s
+                    .quote_snapshots(
+                        1,
+                        free + 1,
+                        RetentionRank {
+                            use_epoch: 10,
+                            role: RetentionRole::Anchor,
+                            consumed_tokens: 64,
+                        },
+                    )
+                    .expect("quote should succeed by evicting a writable victim");
+                assert_eq!(
+                    quote.victims,
+                    vec![if restricted { hot } else { cold }],
+                    "with_snapshot_pages={with_snapshot_pages} shared={shared} hole={hole}"
+                );
+                let report = s.evict_for_pressure(1, 0, true);
+                assert_eq!(
+                    report.retired[0].checkpoint,
+                    if restricted { hot } else { cold },
+                    "with_snapshot_pages={with_snapshot_pages} shared={shared} hole={hole}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3079,6 +3486,475 @@ mod tests {
         assert_eq!(second.retired[0].checkpoint, old_leaf);
         assert!(s.cache.checkpoint(same_epoch_leaf).is_ok());
         s.free_pages.extend(held);
+    }
+
+    #[test]
+    fn page_pressure_forgets_shared_pages_when_an_earlier_owner_leaves() {
+        use crate::cache::RetentionRole;
+        let mut s = super::super::tests::scheduler(2, 24, 4);
+        // When A ends, B and C can free six pages together. Crediting them
+        // with the four pages still held by A would beat D's four private
+        // pages at equal cost per owner.
+        s.share_snapshot_pages(&[8..14, 8..20, 10..20, 20..24])
+            .unwrap();
+        let ids = [0, 1, 2, 3].map(|i| {
+            let snapshot = SnapshotId(i);
+            s.reserve_snapshot_id(snapshot);
+            publish_at(
+                &mut s,
+                &history_fill(i + 1, 32),
+                None,
+                32,
+                Vec::new(),
+                snapshot,
+                RetentionRole::Endpoint,
+                u64::from(i + 1),
+            )
+        });
+        let report = s.evict_for_pressure(10, 0, true);
+        assert_eq!(report.retired[0].checkpoint, ids[3]);
+    }
+
+    fn priced_endpoint(s: &mut RequestScheduler, i: u32, cost: u64) -> CheckpointId {
+        let snapshot = SnapshotId(i);
+        s.reserve_snapshot_id(snapshot);
+        let id = publish_at(
+            s,
+            &history_fill(i + 1, 32),
+            None,
+            32,
+            Vec::new(),
+            snapshot,
+            RetentionRole::Endpoint,
+            u64::from(i + 1),
+        );
+        s.cache.set_host_restore_ns(id, Some(cost));
+        id
+    }
+
+    #[test]
+    fn page_pressure_tracks_shared_pages_across_writable_limits() {
+        let mut s = super::super::tests::scheduler(2, 16, 3);
+        s.share_snapshot_pages(&[6..14, 8..14, 9..13]).unwrap();
+        s.set_device_pages(8);
+        s.set_shared_host_kv(true);
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(1));
+        assert_eq!(s.shared_writable_snapshot_pages, 0);
+
+        s.set_device_pages(11);
+        assert_eq!(s.shared_writable_snapshot_pages, 3);
+        s.reserve_snapshot_id(SnapshotId(2));
+        assert_eq!(s.shared_writable_snapshot_pages, 3);
+        s.set_shared_host_kv(false);
+        assert_eq!(s.shared_writable_snapshot_pages, 6);
+        s.release_snapshot(SnapshotId(0));
+        assert_eq!(s.shared_writable_snapshot_pages, 4);
+
+        s.set_shared_host_kv(true);
+        assert_eq!(s.shared_writable_snapshot_pages, 2);
+        s.release_snapshot(SnapshotId(1));
+        assert_eq!(s.shared_writable_snapshot_pages, 0);
+        s.reserve_snapshot_id(SnapshotId(1));
+        assert_eq!(s.shared_writable_snapshot_pages, 2);
+    }
+
+    #[test]
+    fn page_pressure_compares_fractional_costs_when_whole_prices_tie() {
+        let mut s = super::super::tests::scheduler(2, 16, 3);
+        s.share_snapshot_pages(&[8..14, 8..14, 14..16]).unwrap();
+        let first = priced_endpoint(&mut s, 0, 1);
+        priced_endpoint(&mut s, 1, 1);
+        priced_endpoint(&mut s, 2, 1);
+        // The shared pages cost 2/6 per page. The two private pages cost 1/2.
+        assert_eq!(
+            s.evict_for_pressure(6, 0, true).retired[0].checkpoint,
+            first
+        );
+    }
+
+    #[test]
+    fn page_pressure_keeps_the_inflation_clock_in_page_units() {
+        let mut s = super::super::tests::scheduler(2, 32, 5);
+        s.share_snapshot_pages(&[8..9, 9..10, 10..20, 20..24, 20..24])
+            .unwrap();
+        let stale = priced_endpoint(&mut s, 0, 20);
+        let seed = priced_endpoint(&mut s, 1, 100);
+        s.cache.evict_checkpoint(seed).unwrap();
+        let update = s.cache.advance_completed(s.completed).unwrap();
+        s.apply_completion(update);
+        let fresh = priced_endpoint(&mut s, 2, 10);
+        s.cache.touch_hit(fresh, 42).unwrap();
+        priced_endpoint(&mut s, 3, 500);
+        priced_endpoint(&mut s, 4, 500);
+        // 100 + 4 * 10 / 10 = 104, not (100 + 4 * 10) / 10 = 14.
+        assert_eq!(
+            s.cache.eviction_key(s.cache.checkpoint(fresh).unwrap()).0,
+            104
+        );
+        assert_eq!(
+            s.evict_for_pressure(10, 0, true).retired[0].checkpoint,
+            stale
+        );
+    }
+
+    #[test]
+    fn page_pressure_prices_compaction_through_the_surviving_heir() {
+        let mut s = super::super::tests::scheduler(2, 24, 4);
+        s.share_snapshot_pages(&[8..12, 8..12, 12..14, 14..16])
+            .unwrap();
+        let mut parent = None;
+        let chain = [0, 1, 2].map(|i| {
+            let snapshot = SnapshotId(i);
+            s.reserve_snapshot_id(snapshot);
+            let tokens = 18 + 2 * i as usize;
+            let id = publish_at(
+                &mut s,
+                &history_fill(9, tokens),
+                parent,
+                tokens as u64,
+                Vec::new(),
+                snapshot,
+                RetentionRole::Endpoint,
+                u64::from(i + 1),
+            );
+            parent = Some(id);
+            id
+        });
+        s.cache.pin(chain[2]).unwrap();
+        let other = priced_endpoint(&mut s, 3, 1);
+        s.ensure_resources(s.free_page_count() + 1, 0).unwrap();
+        assert!(s.cache.checkpoint(chain[0]).is_err());
+        assert!(s.cache.checkpoint(chain[1]).is_err());
+        assert!(s.cache.checkpoint(chain[2]).is_ok());
+        assert!(s.cache.checkpoint(other).is_ok());
+    }
+
+    #[test]
+    fn page_pressure_releases_ancestor_tails_with_the_last_leaf() {
+        use crate::cache::RetentionRole::Endpoint;
+        for split in [false, true] {
+            let mut s = super::super::tests::scheduler(1, 12, 3);
+            s.share_snapshot_pages(&[7..8, 7..8, 8..12]).unwrap();
+            let history = history_fill(7, 448);
+            let tails = (0..6)
+                .map(|_| s.pop_free_writable_page().unwrap())
+                .collect();
+            let last = s.pop_free_writable_page().unwrap();
+            s.reserve_snapshot_id(SnapshotId(0));
+            s.reserve_snapshot_id(SnapshotId(1));
+            let mut parent = publish_at(
+                &mut s,
+                &history,
+                None,
+                384,
+                tails,
+                SnapshotId(0),
+                Endpoint,
+                1,
+            );
+            let child = publish_at(
+                &mut s,
+                &history,
+                Some(parent),
+                448,
+                vec![last],
+                SnapshotId(1),
+                Endpoint,
+                2,
+            );
+            if split {
+                s.cache.evict_checkpoint(parent).unwrap();
+                let update = s.cache.advance_completed(s.completed).unwrap();
+                s.apply_completion(update);
+                s.reserve_snapshot_id(SnapshotId(0));
+                let snapshot = StateSnapshot {
+                    id: SnapshotId(0),
+                    consumed_tokens: 384,
+                };
+                let cost = s.checkpoint_cost(snapshot.id, 0, 384, None);
+                parent = s
+                    .cache
+                    .split_compacted_ancestor(
+                        child,
+                        &history,
+                        384,
+                        snapshot,
+                        Fence(0),
+                        Endpoint,
+                        1,
+                        false,
+                        cost,
+                        true,
+                    )
+                    .unwrap()
+                    .id();
+                assert!(parent > child);
+            }
+            s.cache.set_host_restore_ns(parent, Some(6));
+            s.cache.set_host_restore_ns(child, Some(6));
+            let other = priced_endpoint(&mut s, 2, 9);
+            // Six inherited pages, the leaf's page and one shared page
+            // make the pair cheaper per page than the alternative (12/8 < 9/4).
+            s.ensure_resources(8, 0).unwrap();
+            assert_eq!(s.free_page_count(), 8);
+            assert!(s.cache.checkpoint(other).is_ok());
+        }
+    }
+
+    #[test]
+    fn page_pressure_keeps_ancestor_tails_with_a_surviving_heir() {
+        use crate::cache::RetentionRole::{Endpoint, Message};
+        let mut s = super::super::tests::scheduler(1, 11, 4);
+        s.share_snapshot_pages(&[6..7, 6..7, 0..0, 7..11]).unwrap();
+        let history = history_fill(7, 400);
+        let tails = (0..6)
+            .map(|_| s.pop_free_writable_page().unwrap())
+            .collect();
+        for id in 0..3 {
+            s.reserve_snapshot_id(SnapshotId(id));
+        }
+        let parent = publish_at(
+            &mut s,
+            &history,
+            None,
+            384,
+            tails,
+            SnapshotId(0),
+            Endpoint,
+            1,
+        );
+        let mid = publish_at(
+            &mut s,
+            &history,
+            Some(parent),
+            392,
+            vec![],
+            SnapshotId(1),
+            Message,
+            2,
+        );
+        let leaf = publish_at(
+            &mut s,
+            &history,
+            Some(mid),
+            400,
+            vec![],
+            SnapshotId(2),
+            Endpoint,
+            3,
+        );
+        s.cache.pin(leaf).unwrap();
+        s.cache.set_host_restore_ns(parent, Some(6));
+        s.cache.set_host_restore_ns(mid, Some(6));
+        let other = priced_endpoint(&mut s, 3, 16);
+        // Removing the message loses its role, but the pinned leaf retains
+        // the entire tail. The pair would release only one snapshot page.
+        s.ensure_resources(4, 0).unwrap();
+        assert!(s.cache.checkpoint(other).is_err());
+        assert!(s.cache.checkpoint(parent).is_ok());
+        assert!(s.cache.checkpoint(mid).is_ok());
+        assert_eq!(s.cache.page_chain(leaf).unwrap().len(), 6);
+    }
+
+    fn fence_page_candidates(s: &mut RequestScheduler, single_cost: u64) -> CheckpointId {
+        let pending = priced_endpoint(s, 0, 1);
+        let a = priced_endpoint(s, 1, 2);
+        let b = priced_endpoint(s, 2, 2);
+        let single = priced_endpoint(s, 3, single_cost);
+        for id in [pending, a, b, single] {
+            s.cache.mark_used(id, Fence(7)).unwrap();
+        }
+        s.cache.evict_checkpoint(pending).unwrap();
+        single
+    }
+
+    #[test]
+    fn page_pressure_prices_only_the_shortfall_after_pending_releases() {
+        let mut s = super::super::tests::scheduler(1, 20, 4);
+        s.share_snapshot_pages(&[0..9, 9..19, 9..19, 19..20])
+            .unwrap();
+        let single = fence_page_candidates(&mut s, 1);
+        // Nine pending pages leave only one useful page for either choice.
+        assert_eq!(s.pending_page_count(), 9);
+        assert!(matches!(
+            s.ensure_resources(10, 0),
+            Err(crate::Error::Admission(crate::AdmissionError::Capacity(_)))
+        ));
+        assert!(s.cache.checkpoint(single).is_err());
+        assert_eq!(s.stats().snapshot_evictions, 1);
+        assert_eq!(s.pending_page_count(), 10);
+        assert_eq!(s.free_writable_page_count(), 0);
+        let update = s.cache.advance_completed(Fence(7)).unwrap();
+        s.apply_completion(update);
+        s.ensure_resources(10, 0).unwrap();
+        assert_eq!(s.free_writable_page_count(), 10);
+    }
+
+    #[test]
+    fn decoder_growth_prices_only_the_shortfall_after_pending_releases() {
+        let mut s = super::super::tests::scheduler(1, 6, 4);
+        s.share_snapshot_pages(&[2..3, 3..5, 3..5, 5..6]).unwrap();
+        let mut spec = super::super::tests::spec(60, 400);
+        spec.growable_output = true;
+        let handle = s.admit(spec).unwrap();
+        let request = s.request_mut(handle).unwrap();
+        request.phase = RequestPhase::Decode;
+        request.scheduled_consumed = 127;
+        let single = fence_page_candidates(&mut s, 3);
+        assert_eq!(s.pending_page_count(), 1);
+        s.refill_reservations().unwrap();
+        assert!(s.cache.checkpoint(single).is_err());
+        assert_eq!(s.stats().snapshot_evictions, 1);
+        assert_eq!(s.pending_page_count(), 2);
+        assert!(!s.fits_next_rounds(s.request(handle).unwrap()));
+        let update = s.cache.advance_completed(Fence(7)).unwrap();
+        s.apply_completion(update);
+        s.refill_reservations().unwrap();
+        assert!(s.fits_next_rounds(s.request(handle).unwrap()));
+        assert_eq!(s.stats().preemptions, 0);
+    }
+
+    #[test]
+    fn page_pressure_excludes_read_only_tails_from_group_prices() {
+        use crate::cache::RetentionRole::Endpoint;
+        let mut s = super::super::tests::scheduler(1, 10, 3);
+        s.share_snapshot_pages(&[0..2, 0..2, 2..6]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        priced_endpoint(&mut s, 1, 2);
+        let other = priced_endpoint(&mut s, 2, 9);
+        let tails = (0..4)
+            .map(|_| s.pop_free_writable_page().unwrap())
+            .collect();
+        let leaf = publish_at(
+            &mut s,
+            &history_fill(7, 256),
+            None,
+            256,
+            tails,
+            SnapshotId(0),
+            Endpoint,
+            1,
+        );
+        s.cache.set_host_restore_ns(leaf, Some(6));
+        s.set_device_pages(6);
+        s.set_shared_host_kv(true);
+        // Only the two shared pages are writable. Counting the host tail
+        // would make the pair cheaper than the four-page endpoint.
+        s.ensure_resources(4, 0).unwrap();
+        assert_eq!(s.stats().snapshot_evictions, 1);
+        assert!(s.cache.checkpoint(other).is_err());
+    }
+
+    #[test]
+    fn page_pressure_counts_fenced_and_retiring_owners() {
+        for retiring in [false, true] {
+            let mut s = super::super::tests::scheduler(2, 24, 5);
+            s.share_snapshot_pages(&[8..10, 8..10, 10..14, 10..14, 14..15])
+                .unwrap();
+            let cheap = priced_endpoint(&mut s, 0, 1);
+            let peer = priced_endpoint(&mut s, 1, 1);
+            priced_endpoint(&mut s, 2, 500);
+            priced_endpoint(&mut s, 3, 500);
+            priced_endpoint(&mut s, 4, 100);
+            s.cache.mark_used(cheap, Fence(2)).unwrap();
+            if retiring {
+                s.cache.evict_checkpoint(cheap).unwrap();
+            }
+            let report = s.evict_for_pressure(1, 0, true);
+            assert_eq!(
+                report.retired[0].checkpoint,
+                if retiring { peer } else { cheap }
+            );
+            assert_eq!(s.page_snapshot_refs[8], 2);
+            let update = s.cache.advance_completed(Fence(0)).unwrap();
+            s.apply_completion(update);
+            assert!(!s.free_pages.contains(&PageId(8)));
+        }
+    }
+
+    #[test]
+    fn page_pressure_charges_all_owners_before_crediting_shared_pages() {
+        use crate::cache::RetentionRole;
+        let mut s = super::super::tests::scheduler(2, 16, 3);
+        // Both older endpoints cover four pages, but neither can release a
+        // page alone. The newer endpoint can satisfy the deficit on its own.
+        s.share_snapshot_pages(&[8..12, 8..12, 12..14]).unwrap();
+        let ids = [0, 1, 2].map(|i| {
+            let snapshot = SnapshotId(i);
+            s.reserve_snapshot_id(snapshot);
+            publish_at(
+                &mut s,
+                &history_fill(i + 1, 32),
+                None,
+                32,
+                Vec::new(),
+                snapshot,
+                RetentionRole::Endpoint,
+                u64::from(i + 1),
+            )
+        });
+        let held = std::mem::take(&mut s.free_pages);
+        let report = s.evict_for_pressure(2, 0, true);
+        assert_eq!(report.retired.len(), 1);
+        assert_eq!(report.retired[0].checkpoint, ids[2]);
+        let update = s.cache.advance_completed(s.completed).unwrap();
+        s.apply_completion(update);
+        assert_eq!(s.free_page_count(), 2);
+        assert!(s.cache.checkpoint(ids[0]).is_ok());
+        assert!(s.cache.checkpoint(ids[1]).is_ok());
+        s.free_pages.extend(held);
+    }
+
+    #[test]
+    fn page_pressure_counts_private_pages_in_a_shared_group() {
+        let mut s = super::super::tests::scheduler(2, 18, 3);
+        s.share_snapshot_pages(&[8..13, 9..14, 14..18]).unwrap();
+        let a = priced_endpoint(&mut s, 0, 6);
+        let b = priced_endpoint(&mut s, 1, 6);
+        let other = priced_endpoint(&mut s, 2, 9);
+
+        // The pair beats the other endpoint (12/6 < 9/4) only when both
+        // private pages count alongside the four shared pages.
+        let goal = s.free_page_count() + 6;
+        s.ensure_resources(goal, 0).unwrap();
+        assert_eq!(s.free_page_count(), goal);
+        assert!(s.cache.checkpoint(a).is_err());
+        assert!(s.cache.checkpoint(b).is_err());
+        assert!(s.cache.checkpoint(other).is_ok());
+    }
+
+    #[test]
+    fn page_pressure_combines_shared_pages_around_a_nested_owner() {
+        use crate::cache::RetentionRole;
+        let mut s = super::super::tests::scheduler(2, 20, 4);
+        s.share_snapshot_pages(&[8..14, 8..14, 10..12, 14..17])
+            .unwrap();
+        let ids = [0, 1, 2, 3].map(|i| {
+            let snapshot = SnapshotId(i);
+            s.reserve_snapshot_id(snapshot);
+            let tokens = [24, 24, 24, 48][i as usize];
+            publish_at(
+                &mut s,
+                &history_fill(i + 1, tokens),
+                None,
+                tokens as u64,
+                Vec::new(),
+                snapshot,
+                RetentionRole::Endpoint,
+                u64::from(i + 1),
+            )
+        });
+        s.cache.pin(ids[2]).unwrap();
+        // The pair and the singleton cost the same. Only the pair covers
+        // four pages, split across the two sides of the pinned owner's span.
+        let goal = s.free_page_count() + 4;
+        s.ensure_resources(goal, 0).unwrap();
+        assert_eq!(s.free_page_count(), goal);
+        assert!(s.cache.checkpoint(ids[0]).is_err());
+        assert!(s.cache.checkpoint(ids[1]).is_err());
+        assert!(s.cache.checkpoint(ids[2]).is_ok());
+        assert!(s.cache.checkpoint(ids[3]).is_ok());
     }
 
     #[test]
@@ -4451,5 +5327,109 @@ mod tests {
             assert_eq!(s.cache.checkpoint(same_epoch_leaf).is_ok(), !preserve);
             s.free_pages.extend(held);
         }
+    }
+
+    #[test]
+    fn shared_host_kv_pure_paged_kv_eviction_filters_by_writable_page_limit() {
+        use crate::cache::RetentionRole;
+
+        // Pure paged-KV topology (`snapshot_pages.is_empty()`): 0..4 writable device VRAM,
+        // 4..12 read-only shared host VMM.
+        let mut s = super::super::tests::scheduler(2, 12, 6);
+        s.set_device_pages(4);
+        s.set_shared_host_kv(true);
+        assert!(s.snapshot_pages.is_empty());
+        assert!(s.has_shared_host_kv());
+
+        for snap in 0..2u32 {
+            s.reserve_snapshot_id(SnapshotId(snap));
+        }
+        for page in [0u32, 1, 2, 3, 4, 5] {
+            assert!(s.remove_free_page(PageId(page)));
+        }
+
+        // Cold host-VMM checkpoint (epoch 1, pages [4, 5] >= writable_page_limit=4).
+        let host_cold = publish_at(
+            &mut s,
+            &history_fill(11, 128),
+            None,
+            128,
+            vec![PageId(4), PageId(5)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        // Warmer device-VRAM checkpoint (epoch 10, pages [0, 1] < writable_page_limit=4).
+        let dev_warm = publish_at(
+            &mut s,
+            &history_fill(22, 128),
+            None,
+            128,
+            vec![PageId(0), PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            10,
+        );
+        // Pages [2, 3] remain occupied externally, leaving 0 free writable VRAM pages.
+        assert_eq!(s.free_writable_page_count(), 0);
+
+        // 1. SnapshotQuotePool::simulate_quote_after_check under writable page pressure must
+        //    select dev_warm rather than evicting host_cold (which frees 0 writable pages).
+        let quote = s
+            .quote_snapshots(
+                1,
+                2,
+                crate::cache::RetentionRank {
+                    use_epoch: 20,
+                    role: RetentionRole::Anchor,
+                    consumed_tokens: 128,
+                },
+            )
+            .expect("quote should succeed by evicting dev_warm");
+        assert_eq!(
+            quote.victims,
+            vec![dev_warm],
+            "pure paged-KV shared-host snapshot quote must evict writable VRAM victim, not host-VMM"
+        );
+
+        // 2. evict_for_pressure / ensure_resources must evict dev_warm directly and preserve
+        //    host_cold with zero wasted host-VMM evictions.
+        let evictions_before = s.stats().snapshot_evictions;
+        s.ensure_resources(2, 0).unwrap();
+        assert_eq!(s.free_writable_page_count(), 2);
+        assert_eq!(
+            s.stats().snapshot_evictions,
+            evictions_before + 1,
+            "ensure_resources must free writable VRAM in one eviction without evicting host-VMM checkpoints"
+        );
+        assert!(s.cache.checkpoint(dev_warm).is_err());
+        assert!(
+            s.cache.checkpoint(host_cold).is_ok(),
+            "read-only host-VMM checkpoint must remain cached under writable VRAM pressure"
+        );
+
+        // 3. Direct scheduler.evict also respects writable_page_limit on pure paged-KV cores.
+        s.reserve_snapshot_id(SnapshotId(2));
+        assert!(s.remove_free_page(PageId(0)));
+        let dev_warm_2 = publish_at(
+            &mut s,
+            &history_fill(33, 64),
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            20,
+        );
+        let direct = s.evict(crate::cache::EvictionTarget {
+            pages: 1,
+            snapshots: 0,
+        });
+        assert_eq!(direct.retired.len(), 1);
+        assert_eq!(
+            direct.retired[0].checkpoint, dev_warm_2,
+            "direct scheduler.evict must filter by writable_page_limit on shared host-VMM"
+        );
+        assert!(s.cache.checkpoint(host_cold).is_ok());
     }
 }

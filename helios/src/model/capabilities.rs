@@ -19,6 +19,8 @@ pub enum Modality {
     Image,
     Video,
     Audio,
+    Embedding,
+    Score,
 }
 
 impl Modality {
@@ -28,6 +30,8 @@ impl Modality {
             Self::Image => "image",
             Self::Video => "video",
             Self::Audio => "audio",
+            Self::Embedding => "embedding",
+            Self::Score => "score",
         }
     }
 }
@@ -80,6 +84,8 @@ pub struct AudioOutputVariant {
     pub channels: u8,
     pub max_samples_per_step: usize,
     pub streaming: bool,
+    pub diffusion: bool,
+    pub patch_tokens: u64,
     pub default_variant: bool,
 }
 
@@ -89,11 +95,23 @@ pub struct SpeechCapabilities {
     pub languages: Vec<String>,
     pub default_language: String,
     pub supports_instructions: bool,
+    pub default_max_tokens_per_input_token: u32,
+    pub default_max_tokens_offset: u32,
     pub voice_cloning: bool,
     pub audio_input_sample_rate: u32,
     pub audio_input_channels: u8,
     pub audio_input_max_samples: usize,
     pub supports_ref_text: bool,
+}
+
+/// Structural audio transcription capabilities derived from `FrontendContract.transcription`
+/// and graph I/O bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TranscriptionCapabilities {
+    pub has_transcription: bool,
+    pub has_translation: bool,
+    pub binds_language_index: bool,
+    pub dedicated: bool,
 }
 
 /// Structural input/output modalities and variant geometry derived from a loaded core.
@@ -108,7 +126,10 @@ pub struct CoreCapabilities {
     pub image_outputs: Vec<ImageOutputVariant>,
     pub video_outputs: Vec<VideoOutputVariant>,
     pub audio_outputs: Vec<AudioOutputVariant>,
+    pub embedding_dim: Option<usize>,
+    pub score_dim: Option<usize>,
     pub speech: Option<SpeechCapabilities>,
+    pub transcription: Option<TranscriptionCapabilities>,
     pub iteration_bounds: Option<IterationBounds>,
 }
 
@@ -126,14 +147,19 @@ impl CoreCapabilities {
         let mut has_image_output = false;
         let mut has_video_output = false;
         let mut has_audio_output = false;
+        let mut embedding_dim: Option<usize> = None;
+        let mut score_dim: Option<usize> = None;
         let mut logprobs = false;
         let mut prompt_logprobs = false;
         let mut diffusion_encode_binds_image = false;
         let mut prefill_binds_audio_feature_slot = false;
+        let mut binds_language_index = false;
         let mut preview_images = false;
         let mut image_outputs = Vec::new();
         let mut video_outputs = Vec::new();
         let mut audio_outputs = Vec::new();
+        let mut denoise_preview_profiles: std::collections::HashMap<u64, Option<(u32, u32)>> =
+            std::collections::HashMap::new();
 
         for (graph_index, descriptor) in manifest.graphs.iter().enumerate() {
             let semantics = contract.graph(&descriptor.name)?;
@@ -162,6 +188,9 @@ impl CoreCapabilities {
                     ValueSource::AudioFeatureSlot if is_prefill_or_mixed => {
                         prefill_binds_audio_feature_slot = true;
                     }
+                    ValueSource::LanguageIndex => {
+                        binds_language_index = true;
+                    }
                     _ => {}
                 }
             }
@@ -171,6 +200,7 @@ impl CoreCapabilities {
             }
             let mut graph_video_idx: Option<usize> = None;
             let mut graph_audio: Option<(AudioOutputSpec, bool)> = None;
+            let mut graph_preview_dims: Option<(u32, u32)> = None;
             for output in &semantics.outputs {
                 match output.kind {
                     OutputKind::TextTokens => {
@@ -208,6 +238,18 @@ impl CoreCapabilities {
                         });
                     }
                     OutputKind::ImagePreviewRgbU8 => {
+                        if descriptor.kind != crate::execution::GraphKind::DiffusionDenoise {
+                            return Err(
+                                "IMAGE_PREVIEW_RGB_U8 output is only valid on diffusion_denoise graphs"
+                                    .into(),
+                            );
+                        }
+                        if graph_preview_dims.is_some() {
+                            return Err(
+                                "a diffusion_denoise graph may declare at most one IMAGE_PREVIEW_RGB_U8 output"
+                                    .into(),
+                            );
+                        }
                         let buffer = manifest.buffer(&output.buffer)?;
                         output.kind.validate_buffer_layout(
                             descriptor.batch_capacity,
@@ -216,7 +258,8 @@ impl CoreCapabilities {
                             buffer.nbytes,
                             output.rate_hz,
                         )?;
-                        preview_images = true;
+                        let dims = (buffer.shape[2] as u32, buffer.shape[1] as u32);
+                        graph_preview_dims = Some(dims);
                     }
                     OutputKind::VideoRgbU8 => {
                         let buffer = manifest.buffer(&output.buffer)?;
@@ -288,6 +331,52 @@ impl CoreCapabilities {
                             output.default_variant,
                         ));
                     }
+                    OutputKind::EmbeddingF32 => {
+                        let buffer = manifest.buffer(&output.buffer)?;
+                        output.kind.validate_buffer_layout(
+                            descriptor.batch_capacity,
+                            buffer.dtype,
+                            &buffer.shape,
+                            buffer.nbytes,
+                            output.rate_hz,
+                        )?;
+                        let dim = output
+                            .kind
+                            .encode_vector_dim(&buffer.shape)
+                            .ok_or("invalid EMBEDDING_F32 output buffer shape")?;
+                        if let Some(prev) = embedding_dim
+                            && prev != dim
+                        {
+                            return Err(
+                                "all EMBEDDING_F32 outputs in a core must share one vector dimension"
+                                    .into(),
+                            );
+                        }
+                        embedding_dim = Some(dim);
+                    }
+                    OutputKind::ScoreF32 => {
+                        let buffer = manifest.buffer(&output.buffer)?;
+                        output.kind.validate_buffer_layout(
+                            descriptor.batch_capacity,
+                            buffer.dtype,
+                            &buffer.shape,
+                            buffer.nbytes,
+                            output.rate_hz,
+                        )?;
+                        let dim = output
+                            .kind
+                            .encode_vector_dim(&buffer.shape)
+                            .ok_or("invalid SCORE_F32 output buffer shape")?;
+                        if let Some(prev) = score_dim
+                            && prev != dim
+                        {
+                            return Err(
+                                "all SCORE_F32 outputs in a core must share one score dimension"
+                                    .into(),
+                            );
+                        }
+                        score_dim = Some(dim);
+                    }
                 }
             }
             if let Some((audio, default_variant)) = graph_audio {
@@ -318,6 +407,7 @@ impl CoreCapabilities {
                     }
                     video_outputs[v_idx].audio = Some(audio);
                 } else {
+                    let is_diffusion = descriptor.kind == crate::execution::GraphKind::DiffusionDecode;
                     audio_outputs.push(AudioOutputVariant {
                         graph_name: descriptor.name.clone(),
                         graph_index,
@@ -327,15 +417,61 @@ impl CoreCapabilities {
                         max_samples_per_step: audio.samples_per_channel,
                         streaming: semantics.has_standalone_ar_audio_output()
                             && semantics.kind.is_text_forward(),
+                        diffusion: is_diffusion,
+                        patch_tokens: if is_diffusion {
+                            descriptor.token_capacity as u64
+                        } else {
+                            0
+                        },
                         default_variant,
                     });
                 }
             }
+            if descriptor.kind == crate::execution::GraphKind::DiffusionDenoise {
+                let profile = descriptor.token_capacity as u64;
+                if let Some(&existing) = denoise_preview_profiles.get(&profile) {
+                    if existing != graph_preview_dims {
+                        return Err(format!(
+                            "inconsistent IMAGE_PREVIEW_RGB_U8 declarations across diffusion_denoise batch sizes for {profile} patch tokens"
+                        )
+                        .into());
+                    }
+                } else {
+                    denoise_preview_profiles.insert(profile, graph_preview_dims);
+                }
+            }
+        }
+        if !image_outputs.is_empty() {
+            let mut any_image_preview = false;
+            let mut all_image_preview = true;
+            for variant in &image_outputs {
+                let has_preview = denoise_preview_profiles
+                    .get(&variant.patch_tokens)
+                    .is_some_and(Option::is_some);
+                any_image_preview |= has_preview;
+                all_image_preview &= has_preview;
+            }
+            if any_image_preview && !all_image_preview {
+                return Err(
+                    "IMAGE_PREVIEW_RGB_U8 must be declared across all image diffusion_denoise profiles when enabled"
+                        .into(),
+                );
+            }
+            preview_images = all_image_preview;
         }
         if legacy_implicit_outputs {
             logprobs = manifest.max_top_logprobs()? > 0;
             prompt_logprobs = manifest.prompt_logprob_capacity()? > 0;
         }
+
+        let has_video_input = has_image_input
+            && has_text_output
+            && contract
+                .frontend
+                .image_tokens
+                .as_ref()
+                .and_then(|tokens| tokens.video_feature_token)
+                .is_some();
 
         let mut input_modalities = Vec::new();
         if has_text_input {
@@ -343,6 +479,9 @@ impl CoreCapabilities {
         }
         if has_image_input {
             input_modalities.push(Modality::Image);
+        }
+        if has_video_input {
+            input_modalities.push(Modality::Video);
         }
         if has_audio_input {
             input_modalities.push(Modality::Audio);
@@ -361,15 +500,25 @@ impl CoreCapabilities {
         if has_audio_output {
             output_modalities.push(Modality::Audio);
         }
+        if embedding_dim.is_some() {
+            output_modalities.push(Modality::Embedding);
+        }
+        if score_dim.is_some() {
+            output_modalities.push(Modality::Score);
+        }
 
         let image_editing = contract.vision.enabled() && diffusion_encode_binds_image;
-        let voice_cloning = contract.audio_input.enabled() && prefill_binds_audio_feature_slot;
+        let voice_cloning = contract.audio_input.enabled()
+            && prefill_binds_audio_feature_slot
+            && contract.frontend.transcription.is_none();
         let speech = if !audio_outputs.is_empty() || contract.frontend.speech.is_some() {
             let sf = contract.frontend.speech.as_ref();
             Some(SpeechCapabilities {
                 languages: sf.map(|s| s.languages.clone()).unwrap_or_default(),
                 default_language: sf.map(|s| s.default_language.clone()).unwrap_or_default(),
                 supports_instructions: sf.is_some_and(|s| s.supports_instructions),
+                default_max_tokens_per_input_token: sf.map_or(0, |s| s.default_max_tokens_per_input_token),
+                default_max_tokens_offset: sf.map_or(0, |s| s.default_max_tokens_offset),
                 voice_cloning,
                 audio_input_sample_rate: contract.audio_input.sample_rate,
                 audio_input_channels: contract.audio_input.channels,
@@ -379,6 +528,25 @@ impl CoreCapabilities {
         } else {
             None
         };
+
+        let transcription = contract
+            .frontend
+            .transcription
+            .as_ref()
+            .filter(|tf| {
+                contract.audio_input.enabled()
+                    && has_text_output
+                    && !contract.has_audio_output()
+                    && contract.frontend.speech.is_none()
+                    && (!tf.prompt_template.trim().is_empty()
+                        || !tf.translation_prompt_template.trim().is_empty())
+            })
+            .map(|tf| TranscriptionCapabilities {
+                has_transcription: !tf.prompt_template.trim().is_empty(),
+                has_translation: !tf.translation_prompt_template.trim().is_empty(),
+                binds_language_index,
+                dedicated: contract.is_dedicated_transcription(),
+            });
 
         Ok(Self {
             input_modalities,
@@ -390,7 +558,10 @@ impl CoreCapabilities {
             image_outputs,
             video_outputs,
             audio_outputs,
+            embedding_dim,
+            score_dim,
             speech,
+            transcription,
             iteration_bounds: contract.iteration_bounds,
         })
     }
@@ -403,15 +574,43 @@ impl CoreCapabilities {
         self.output_modalities.contains(&modality)
     }
 
+    /// Whether this core exposes dense float32 embeddings (`/v1/embeddings`).
+    pub fn serves_embeddings(&self) -> bool {
+        self.produces(Modality::Embedding) && self.embedding_dim.is_some()
+    }
+
+    /// Whether this core exposes scalar cross-encoder reranking scores (`/v1/rerank`, `/rerank`).
+    pub fn serves_rerank(&self) -> bool {
+        self.produces(Modality::Score) && self.score_dim == Some(1)
+    }
+
     /// Whether this core exposes at least one servable NV12 video output variant (`/v1/videos`).
     pub fn serves_video(&self) -> bool {
         self.produces(Modality::Video) && !self.video_outputs.is_empty()
     }
 
-    /// Whether this core exposes at least one streaming autoregressive audio output variant
-    /// (`/v1/audio/speech`, `/v1/audio/voices`).
+    /// Whether this core exposes at least one servable audio output variant
+    /// (streaming autoregressive or standalone diffusion `AUDIO_PCM_F32`) on `/v1/audio/speech`.
     pub fn serves_audio_speech(&self) -> bool {
-        self.produces(Modality::Audio) && self.default_streaming_audio_output().is_some()
+        self.produces(Modality::Audio)
+            && (self.default_streaming_audio_output().is_some()
+                || self.default_diffusion_audio_output().is_some())
+    }
+
+    /// Whether this core declares a transcription prompt template (`/v1/audio/transcriptions`).
+    pub fn serves_audio_transcription(&self) -> bool {
+        self.transcription.is_some_and(|t| t.has_transcription)
+    }
+
+    /// Whether this core declares a translation prompt template (`/v1/audio/translations`).
+    pub fn serves_audio_translation(&self) -> bool {
+        self.transcription.is_some_and(|t| t.has_translation)
+    }
+
+    /// Whether this core is a dedicated non-chat ASR core (transcription declared with an empty
+    /// `assistant_marker`).
+    pub fn is_dedicated_audio_transcription(&self) -> bool {
+        self.transcription.is_some_and(|t| t.dedicated)
     }
 
     /// Default streaming autoregressive `AUDIO_PCM_F32` output variant, if any.
@@ -422,6 +621,64 @@ impl CoreCapabilities {
             return Some(first);
         }
         streaming.find(|v| v.default_variant).or(Some(first))
+    }
+
+    /// Standalone diffusion `AUDIO_PCM_F32` output variants (declared on `DIFFUSION_DECODE`
+    /// without a co-emitted `VIDEO_NV12_U8` track).
+    pub fn diffusion_audio_outputs(&self) -> impl Iterator<Item = &AudioOutputVariant> {
+        self.audio_outputs
+            .iter()
+            .filter(|v| v.diffusion && !v.streaming)
+    }
+
+    /// Index within `diffusion_audio_outputs()` of the default standalone diffusion audio variant.
+    pub fn default_diffusion_audio_output_index(&self) -> Option<usize> {
+        let mut iter = self.diffusion_audio_outputs().enumerate();
+        let (first_idx, first) = iter.next()?;
+        if first.default_variant {
+            return Some(first_idx);
+        }
+        iter.find(|(_, v)| v.default_variant)
+            .map(|(idx, _)| idx)
+            .or(Some(first_idx))
+    }
+
+    /// Default standalone diffusion `AUDIO_PCM_F32` output variant, if any.
+    pub fn default_diffusion_audio_output(&self) -> Option<&AudioOutputVariant> {
+        self.diffusion_audio_outputs()
+            .find(|v| v.default_variant)
+            .or_else(|| self.diffusion_audio_outputs().next())
+    }
+
+    /// Verify every standalone diffusion `AUDIO_PCM_F32` variant has a unique
+    /// `(batch_capacity, sample_rate, channels, max_samples_per_step)` identity in `manifest`.
+    pub fn validate_unique_diffusion_audio_variants(
+        &self,
+        manifest: &ExecutionManifest,
+    ) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for variant in self.diffusion_audio_outputs() {
+            let descriptor = manifest
+                .graphs
+                .get(variant.graph_index)
+                .ok_or("diffusion audio output variant references an unknown graph index")?;
+            if !seen.insert((
+                descriptor.batch_capacity,
+                variant.sample_rate,
+                variant.channels,
+                variant.max_samples_per_step,
+            )) {
+                return Err(format!(
+                    "duplicate diffusion_decode audio variant {}Hz/{}ch/{} samples at batch_capacity {}",
+                    variant.sample_rate,
+                    variant.channels,
+                    variant.max_samples_per_step,
+                    descriptor.batch_capacity
+                )
+                .into());
+            }
+        }
+        Ok(())
     }
 
     /// Verify every `VIDEO_NV12_U8` variant has a unique
@@ -651,6 +908,9 @@ mod tests {
                 prefix_boundary: None,
                 image_tokens: None,
                 speech: None,
+                reasoning_effort: None,
+                encode: None,
+                transcription: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {

@@ -570,7 +570,8 @@ class PreparedSampling:
     """Captured FlashInfer sampling with explicit request-owned Philox state.
 
     Penalties and grammar precede temperature and FlashInfer top-k, softmax,
-    and top-p. Both cutoff filters retain boundary ties. Min-p keeps equality
+    and top-p (on <=16-SM GPUs, multi-CTA top-k runs in probability space
+    after softmax). Both cutoff filters retain boundary ties. Min-p keeps equality
     against the largest remaining probability, then renormalizes. Temperature
     must be positive.
 
@@ -643,7 +644,7 @@ class PreparedSampling:
                 records, frame_index, submission_sequence,
                 grammar_delivery.last_commit_seq, grammar_delivery.last_emitted_count,
                 grammar_delivery.last_emitted_tokens, state.capacity, record_fields, commit_cap,
-                triton.next_power_of_2(max(commit_cap, 1)))
+                triton.next_power_of_2(max(commit_cap, 1)), EMITTED_COUNT_FIELD, TOKEN_FIELD)
         else:
             self._score_kernel = _scores
             self._score_args = (logits, self.scores, row_slot_ids, row_generations, live_rows, state.generation,

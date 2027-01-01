@@ -192,19 +192,74 @@ def _execution_identity(source_identity, source, device, kernels, bindings=()):
                                       protocol=5)).hexdigest()
 
 
+def _tuner_candidate_weight(tuner):
+    """Return the estimated tuning trial weight (>0) for a multi-candidate tuner, or 0 if single-candidate."""
+    if len(getattr(tuner, "launchers", None) or ()) == 1:
+        return 0
+    compile_count = len(getattr(tuner, "compile_results", None) or ())
+    config_count = len(getattr(tuner, "configs", None) or ())
+    candidates = max(compile_count, config_count)
+    inductor_meta = getattr(tuner, "inductor_meta", None) or {}
+    has_refinement = bool(inductor_meta.get("combo_tuning_groups")) or bool(
+        inductor_meta.get("coordinate_descent_tuning", False)
+    )
+    if candidates <= 1 and not has_refinement:
+        return 0
+    return max(candidates, 2)
+
+
+def _assign_sharded_owners(inventories, known_winners, *, weights_by_rank, owner_load):
+    """Assign one deterministic owner per unknown identity, LPT-balancing trial weight across ranks."""
+    ranks_by_identity = {}
+    for rank, identities in enumerate(inventories):
+        for identity in identities:
+            if identity not in known_winners:
+                ranks_by_identity.setdefault(identity, []).append(rank)
+    owners = {}
+    load = dict(owner_load)
+    weighted_multi = []
+    for identity in sorted(ranks_by_identity):
+        eligible = ranks_by_identity[identity]
+        unfrozen_multi = [rank for rank in eligible if weights_by_rank[rank].get(identity, 0) > 0]
+        if len(unfrozen_multi) <= 1:
+            owners[identity] = unfrozen_multi[0] if unfrozen_multi else eligible[0]
+            continue
+        weight = max(weights_by_rank[rank][identity] for rank in unfrozen_multi)
+        weighted_multi.append((weight, identity, unfrozen_multi))
+    # Largest-Processing-Time-first balances unequal candidate counts (e.g. 2 vs 16 configs).
+    weighted_multi.sort(key=lambda item: (-item[0], item[1]))
+    for weight, identity, unfrozen_multi in weighted_multi:
+        owner = min(unfrozen_multi, key=lambda rank: (load.get(rank, 0), rank))
+        owners[identity] = owner
+        load[owner] = load.get(owner, 0) + weight
+    return owners, load
+
+
 class InductorSelections:
     """One canonical winner per exact generated kernel across a preparation catalog."""
 
-    def __init__(self, device, *, coordinator=None, lock_gpu_clocks=False, source_identity=None):
+    def __init__(self, device, *, coordinator=None, lock_gpu_clocks=False, source_identity=None,
+                 reconcile_across_ranks=True):
         self.device = torch.device(device)
         self.coordinator = coordinator
         self.lock_gpu_clocks = lock_gpu_clocks
         self.source_identity = source_identity
+        self.reconcile_across_ranks = bool(reconcile_across_ranks)
         self.winners = {}
         self.winner_keys = {}
         self.instances = {}
         self.forwards = {}
         self._installed_updates = set()
+        self._owner_load = {}
+        self._planned_owners = None
+        self._skip_identities = frozenset()
+
+    def _local_rank_index(self):
+        if self.coordinator is None:
+            return 0
+        import torch.distributed as dist
+
+        return self.coordinator.ranks.index(dist.get_rank())
 
     def _gather(self, value):
         if self.coordinator is None:
@@ -278,7 +333,10 @@ class InductorSelections:
     def _tuning(self, bindings, *, frozen):
         stack = None
         saved = []
-        tuners = {id(tuner): tuner for _, _, tuner in bindings.values()}
+        skip_identities = frozenset() if frozen else self._skip_identities
+        tuners = {}
+        for identity, _, tuner in bindings.values():
+            tuners.setdefault(id(tuner), (identity, tuner))
 
         def selection(method):
             def run(*args, **kwargs):
@@ -292,6 +350,24 @@ class InductorSelections:
                     finally:
                         stack = None
             return run
+
+        def skip_autotune(tuner):
+            def run(*args, **kwargs):
+                launchers = getattr(tuner, "launchers", None) or ()
+                if len(launchers) > 1:
+                    chosen = min(
+                        launchers,
+                        key=lambda launcher: (
+                            getattr(launcher, "n_spills", 0) or 0,
+                            getattr(launcher, "shared", 0) or 0,
+                            getattr(launcher, "n_regs", 0) or 0,
+                        ),
+                    )
+                    tuner.launchers = [chosen]
+            return run
+
+        def skip_refinement(best, *args, **kwargs):
+            return best
 
         def benchmark(method):
             def run(*args, **kwargs):
@@ -319,14 +395,20 @@ class InductorSelections:
             return run
 
         try:
-            for tuner in tuners.values():
+            for identity, tuner in tuners.values():
+                skip = (not frozen) and (identity in skip_identities)
                 for name in ('autotune_to_one_config', '_combo_sequential_autotune',
                              'coordinate_descent_tuning', 'bench', '_precompile_config'):
                     previous = tuner.__dict__.get(name)
                     saved.append((tuner, name, previous, name in tuner.__dict__))
                     method = getattr(tuner, name)
-                    wrapper = (compile_result(tuner, method) if name == '_precompile_config' else
-                               benchmark(method) if name == 'bench' else selection(method))
+                    if skip and name == 'autotune_to_one_config':
+                        wrapper = skip_autotune(tuner)
+                    elif skip and name in ('_combo_sequential_autotune', 'coordinate_descent_tuning'):
+                        wrapper = skip_refinement
+                    else:
+                        wrapper = (compile_result(tuner, method) if name == '_precompile_config' else
+                                   benchmark(method) if name == 'bench' else selection(method))
                     setattr(tuner, name, wrapper)
             yield
         finally:
@@ -352,13 +434,45 @@ class InductorSelections:
             for cache_key, entry in bindings.items():
                 combined_bindings[(id(bound), cache_key)] = entry
         was_all_frozen = all(per_bound_was_frozen)
-        inventory = sorted({identity for identity, _, _ in combined_bindings.values()})
-        variants = {}
-        for variant, identities in self._gather((variant_tag, inventory)):
-            if variant in variants and variants[variant] != identities:
-                raise RuntimeError(f"equivalent compiled forward variant {variant!r} has different Inductor kernels")
-            variants[variant] = identities
+        planned_owners = None
+        skip_identities = frozenset()
+        if self.reconcile_across_ranks:
+            inventory = sorted({identity for identity, _, _ in combined_bindings.values()})
+            local_weights = {}
+            for identity, _, tuner in combined_bindings.values():
+                weight = _tuner_candidate_weight(tuner)
+                if weight > 0:
+                    local_weights[identity] = max(local_weights.get(identity, 0), weight)
+            gathered_inventories = self._gather((variant_tag, inventory, local_weights, was_all_frozen))
+            variants = {}
+            inventories = []
+            weights_by_rank = []
+            any_unfrozen = False
+            for variant, identities, weights, rank_frozen in gathered_inventories:
+                if variant in variants and variants[variant] != identities:
+                    raise RuntimeError(f"equivalent compiled forward variant {variant!r} has different Inductor kernels")
+                variants[variant] = identities
+                inventories.append(identities)
+                weights_by_rank.append({} if rank_frozen else dict(weights))
+                any_unfrozen = any_unfrozen or (not rank_frozen)
+            if any_unfrozen and len(inventories) > 1:
+                owners, next_load = _assign_sharded_owners(
+                    inventories,
+                    self.winners,
+                    weights_by_rank=weights_by_rank,
+                    owner_load=self._owner_load,
+                )
+                me = self._local_rank_index()
+                if not was_all_frozen:
+                    skip_identities = frozenset(
+                        identity
+                        for identity, owner in owners.items()
+                        if owner != me and weights_by_rank[me].get(identity, 0) > 0
+                    )
+                planned_owners = (owners, next_load)
         failure = None
+        previous_skip = self._skip_identities
+        self._skip_identities = skip_identities
         try:
             with warmup(), self._tuning(combined_bindings, frozen=was_all_frozen):
                 if before_run is not None:
@@ -369,8 +483,14 @@ class InductorSelections:
             if self.coordinator is None and isinstance(error, BindingMismatch):
                 raise
             failure = f"{type(error).__name__}: {error}"
+        finally:
+            self._skip_identities = previous_skip
         self._check(failure)
-        reconciled_identities = self._reconcile_identities(combined_bindings)
+        self._planned_owners = planned_owners
+        try:
+            reconciled_identities = self._reconcile_identities(combined_bindings)
+        finally:
+            self._planned_owners = None
         local_bound_modified = tuple(
             (not was_frozen) or installed or bool(identities & reconciled_identities)
             for was_frozen, installed, identities in zip(
@@ -403,13 +523,14 @@ class InductorSelections:
         except Exception as error:
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)
-        gathered = self._gather(actual)
-        agreed = {}
-        for rank in gathered:
-            for identity, selection in rank.items():
-                if identity in agreed and agreed[identity] != selection:
-                    raise RuntimeError("equivalent Inductor kernels disagree after frozen warmup")
-                agreed[identity] = selection
+        if self.reconcile_across_ranks:
+            gathered = self._gather(actual)
+            agreed = {}
+            for rank in gathered:
+                for identity, selection in rank.items():
+                    if identity in agreed and agreed[identity] != selection:
+                        raise RuntimeError("equivalent Inductor kernels disagree after frozen warmup")
+                    agreed[identity] = selection
         for bound in bounds:
             self._installed_updates.discard(id(bound))
         return frozenset(id(bound) for bound, modified in zip(bounds, any_bound_modified, strict=True) if modified)
@@ -428,17 +549,48 @@ class InductorSelections:
         )
         return self._warm_bounds(bounds, run_fn, warmup, variant_tag=variant_tag, before_run=before_run)
 
+    def _install_winners(self, identities):
+        changed = set()
+        for identity in identities:
+            winner_key = self.winner_keys.get(identity)
+            for tuner in self.instances.get(identity, {}).values():
+                if not _tuner_matches_winner(tuner, winner_key):
+                    _install(tuner, self.winners[identity])
+                    changed.add(identity)
+        return changed
+
     def _reconcile_identities(self, bindings):
         import torch.distributed as dist
 
         local = {identity: tuner for identity, _, tuner in bindings.values()}
+        if not self.reconcile_across_ranks:
+            changed = set()
+            failure = None
+            try:
+                for identity, tuner in local.items():
+                    if identity not in self.winners:
+                        selected = _selected(tuner)
+                        self.winners[identity] = pickle.dumps(selected)
+                        self.winner_keys[identity] = (vars(selected.config), selected.kernel.cubin_raw)
+                changed = self._install_winners(local)
+            except Exception as error:
+                failure = f"{type(error).__name__}: {error}"
+            self._check(failure)
+            return changed
         inventories = self._gather(sorted(local))
-        owners = {}
+        planned = self._planned_owners
+        planned_map = planned[0] if planned is not None else None
+        next_load = planned[1] if planned is not None else None
+        eligible_by_identity = {}
         for rank, identities in enumerate(inventories):
             for identity in identities:
                 if identity not in self.winners:
-                    owners.setdefault(identity, rank)
-        me = 0 if self.coordinator is None else self.coordinator.ranks.index(dist.get_rank())
+                    eligible_by_identity.setdefault(identity, []).append(rank)
+        owners = {}
+        for identity, eligible in eligible_by_identity.items():
+            owner = planned_map.get(identity) if planned_map is not None else None
+            owners[identity] = owner if owner in eligible else eligible[0]
+        me = self._local_rank_index()
         payload, failure = {}, None
         try:
             for identity, owner in owners.items():
@@ -459,15 +611,12 @@ class InductorSelections:
             for identity, (encoded, winner_key) in message[0].items():
                 self.winners[identity] = encoded
                 self.winner_keys[identity] = winner_key
+        if next_load is not None:
+            self._owner_load = next_load
         changed = set()
         failure = None
         try:
-            for identity in set(local) | set(owners):
-                winner_key = self.winner_keys.get(identity)
-                for tuner in self.instances.get(identity, {}).values():
-                    if not _tuner_matches_winner(tuner, winner_key):
-                        _install(tuner, self.winners[identity])
-                        changed.add(identity)
+            changed = self._install_winners(set(local) | set(owners))
         except Exception as error:
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)

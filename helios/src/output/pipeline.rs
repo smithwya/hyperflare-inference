@@ -21,6 +21,9 @@ pub struct OutputConfig {
     pub content: TaggedConfig,
     /// Delimiters that occupy one tokenizer token and count only when generated as it.
     pub control_tokens: Vec<(u32, String)>,
+    /// True when a structured answer constraint may be followed by tool calls after
+    /// answer text begins (Lark answer grammars on `DELIMITED_ARGS_JSON`).
+    pub structured_allows_tools: bool,
 }
 
 impl OutputConfig {
@@ -52,12 +55,14 @@ pub enum OutputPipeline {
     DelimitedArgsJson(super::delimited_args::DelimitedArgsOutput),
     MiniMaxXml(TaggedOutput<super::minimax_xml::MiniMaxXml>),
     GemmaCall(TaggedOutput<super::gemma_call::GemmaCall>),
+    XmlFunctionElements(TaggedOutput<super::xml_function::XmlFunctionElements>),
     TaggedJson(TaggedOutput<super::tagged_json::TaggedJson>),
     Text(TaggedOutput<PlainText>),
 }
 
 pub struct PlainText;
 impl super::tagged::ToolDialect for PlainText {
+    type State = ();
     const NAME: &'static str = "plain text";
     const TRIM_NEWLINES: bool = false;
     const OPEN: &'static str = "";
@@ -84,6 +89,7 @@ macro_rules! dispatch {
             OutputPipeline::DelimitedArgsJson($parser) => $body,
             OutputPipeline::MiniMaxXml($parser) => $body,
             OutputPipeline::GemmaCall($parser) => $body,
+            OutputPipeline::XmlFunctionElements($parser) => $body,
             OutputPipeline::TaggedJson($parser) => $body,
             OutputPipeline::Text($parser) => $body,
         }
@@ -102,12 +108,15 @@ impl OutputPipeline {
             Some((ToolParserKind::TmlJson, _, _)) => Self::Tml(super::tml::TmlOutput::new(config.content, config.control_tokens)),
             Some((ToolParserKind::DelimitedArgsJson, _, _)) => {
                 let tool = config.syntax.tools.as_ref().unwrap();
-                Self::DelimitedArgsJson(super::delimited_args::DelimitedArgsOutput::new(
-                    config.content,
-                    tool,
-                    reasoning,
-                    config.control_tokens,
-                ))
+                Self::DelimitedArgsJson(
+                    super::delimited_args::DelimitedArgsOutput::new(
+                        config.content,
+                        tool,
+                        reasoning,
+                        config.control_tokens,
+                    )
+                    .with_structured_tools(config.structured_allows_tools),
+                )
             }
             Some((ToolParserKind::Atem, _, _)) => Self::Recipient(super::recipient::RecipientOutput::new(config.content, config.control_tokens)),
             Some((ToolParserKind::QwenCoder, 0, _)) => Self::CompactFunctionTags(
@@ -135,6 +144,9 @@ impl OutputPipeline {
             Some((ToolParserKind::GemmaCall, _, _)) => Self::GemmaCall(
                 TaggedOutput::new(config.content).with_reasoning(reasoning, &config.control_tokens),
             ),
+            Some((ToolParserKind::XmlFunctionElements, _, _)) => Self::XmlFunctionElements(
+                TaggedOutput::new(config.content).with_reasoning(reasoning, &config.control_tokens),
+            ),
             Some((ToolParserKind::TaggedJson, _, _)) => {
                 let tool = config.syntax.tools.as_ref().unwrap();
                 Self::TaggedJson(
@@ -160,6 +172,7 @@ impl OutputPipeline {
                 | ToolParserKind::GlmArgumentTags
                 | ToolParserKind::MiniMaxXml
                 | ToolParserKind::GemmaCall
+                | ToolParserKind::XmlFunctionElements
                 | ToolParserKind::TaggedJson
                 | ToolParserKind::DelimitedArgsJson,
             )
@@ -185,6 +198,7 @@ impl OutputPipeline {
             | ToolParserKind::Dsml
             | ToolParserKind::MiniMaxXml
             | ToolParserKind::GemmaCall
+            | ToolParserKind::XmlFunctionElements
             | ToolParserKind::TaggedJson => vec![],
         }
     }
@@ -216,6 +230,11 @@ impl OutputPipeline {
                 .concat(),
                 ToolParserKind::MiniMaxXml => dialect::<super::minimax_xml::MiniMaxXml>(),
                 ToolParserKind::GemmaCall => dialect::<super::gemma_call::GemmaCall>(),
+                ToolParserKind::XmlFunctionElements => [
+                    dialect::<super::xml_function::XmlFunctionElements>(),
+                    super::xml_function::PARAM_MARKERS.to_vec(),
+                ]
+                .concat(),
                 ToolParserKind::TaggedJson => vec![tools.open.as_str(), tools.close.as_str()],
                 ToolParserKind::Dsml => super::dsml::CONTROL_MARKERS.to_vec(),
                 ToolParserKind::Xtml
@@ -319,6 +338,11 @@ impl OutputPipeline {
             }
             Some((ToolParserKind::GemmaCall, _, _)) => {
                 TaggedOutput::<super::gemma_call::GemmaCall>::grammar_envelope(&config.content)
+            }
+            Some((ToolParserKind::XmlFunctionElements, _, _)) => {
+                TaggedOutput::<super::xml_function::XmlFunctionElements>::grammar_envelope(
+                    &config.content,
+                )
             }
             Some((ToolParserKind::TaggedJson, _, _)) => {
                 TaggedOutput::<super::tagged_json::TaggedJson>::grammar_envelope(&config.content)
@@ -429,6 +453,7 @@ mod tests {
                 start: crate::output::tagged::OutputStart::Content,
                 tools,
             },
+            structured_allows_tools: false,
         });
         let mut output = Accumulator::new("contract".into());
         for character in text.chars() {
@@ -470,6 +495,7 @@ mod tests {
                 start: crate::output::tagged::OutputStart::Reasoning,
                 tools: vec![json!({"function":{"name":"lookup"}})],
             },
+            structured_allows_tools: false,
         };
         let mut parser = OutputPipeline::new(config(syntax.clone()));
         assert!(parser.reasoning_open());
@@ -591,6 +617,7 @@ mod tests {
                     structured: false,
                     tools: tools.clone(),
                 },
+                structured_allows_tools: false,
             };
             let mut parser = OutputPipeline::new(config);
             let mut output = Accumulator::new("xml".into());
@@ -634,6 +661,7 @@ mod tests {
                 structured: true,
                 tools: vec![],
             },
+            structured_allows_tools: false,
         };
         assert_eq!(
             OutputPipeline::grammar_envelope(&config)
@@ -685,6 +713,7 @@ mod tests {
                     structured: false,
                     tools: tools.clone(),
                 },
+                structured_allows_tools: false,
             });
             let mut output = Accumulator::new("gemma".into());
             for part in [&text[..split], &text[split..]] {
@@ -735,6 +764,7 @@ mod tests {
                 structured: true,
                 tools: tools.clone(),
             },
+            structured_allows_tools: false,
         })
         .unwrap();
         assert_eq!(envelope.reasoning_end.as_deref(), Some("<channel|>"));
@@ -780,6 +810,7 @@ mod tests {
                 start,
                 tools: tools.to_vec(),
             },
+            structured_allows_tools: false,
         });
         let mut output = Accumulator::new("delimited".into());
         let mut push = |input: Input<'_>| {
@@ -829,6 +860,7 @@ mod tests {
                 start,
                 tools: tools.to_vec(),
             },
+            structured_allows_tools: false,
         });
         let mut output = Accumulator::new("delimiters".into());
         let mut send = |parser: &mut OutputPipeline, input: Input<'_>| {
@@ -1036,6 +1068,7 @@ mod tests {
                 start: OutputStart::Reasoning,
                 tools: vec![],
             },
+            structured_allows_tools: false,
         });
         let mut composer = String::new();
         let mut spans = vec![];
@@ -1166,6 +1199,7 @@ mod tests {
                         start,
                         tools: vec![],
                     },
+                    structured_allows_tools: false,
                 });
                 let mut events = parser.push(Input::Text("plan")).unwrap();
                 events.extend(parser.push(Input::Token(token)).unwrap());
@@ -1675,6 +1709,7 @@ mod tests {
                 start: OutputStart::Reasoning,
                 tools: tools.to_vec(),
             },
+            structured_allows_tools: false,
         })
         .unwrap();
         assert_eq!(envelope.reasoning_end.as_deref(), Some("<ctrl2>"));
@@ -1739,6 +1774,7 @@ mod tests {
                 start: OutputStart::Reasoning,
                 tools: vec![],
             },
+            structured_allows_tools: false,
         })
         .unwrap();
         assert_eq!(envelope.reasoning_end.as_deref(), Some("<ctrl2>"));
@@ -1763,6 +1799,7 @@ mod tests {
                 start: OutputStart::Reasoning,
                 tools: tools.to_vec(),
             },
+            structured_allows_tools: false,
         })
         .unwrap();
         assert_eq!(dsml_envelope.reasoning_end.as_deref(), Some("</think>"));
@@ -1785,6 +1822,7 @@ mod tests {
                 start: OutputStart::Reasoning,
                 tools: tools.to_vec(),
             },
+            structured_allows_tools: false,
         })
         .unwrap();
         assert_eq!(
@@ -1821,6 +1859,9 @@ mod tests {
             prefix_boundary: None,
             image_tokens: None,
             speech: None,
+            reasoning_effort: None,
+            encode: None,
+            transcription: None,
         };
         let config = OutputConfig {
             syntax,
@@ -1836,6 +1877,7 @@ mod tests {
                 start: super::super::tagged::OutputStart::Content,
                 tools: vec![json!({"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}})],
             },
+            structured_allows_tools: false,
         };
         let envelope = OutputPipeline::grammar_envelope(&config).unwrap();
         let delimited = envelope.delimited_args.as_ref().unwrap();
@@ -1898,6 +1940,9 @@ mod tests {
             prefix_boundary: None,
             image_tokens: None,
             speech: None,
+            reasoning_effort: None,
+            encode: None,
+            transcription: None,
         };
         // Neither `<multi_think>` nor `</multi_think>` is a single-token control.
         let config = OutputConfig {
@@ -1908,6 +1953,7 @@ mod tests {
                 start: super::super::tagged::OutputStart::Content,
                 tools: vec![],
             },
+            structured_allows_tools: false,
         };
         let envelope = OutputPipeline::grammar_envelope(&config).unwrap();
         let delimited = envelope.delimited_args.as_ref().unwrap();

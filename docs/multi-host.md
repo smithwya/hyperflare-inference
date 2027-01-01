@@ -17,22 +17,58 @@ All modes share the same native core receiver and ConnectX-7 (CX7) transport; se
 
 Graph input uploads use rank-control packets of at most 64 MiB. Larger input sets split on
 tensor-element boundaries within the prepared input-frame extent; small inputs fit in one
-packet. Peers validate the complete upload set before acknowledging readiness, and graph
-replay begins only after every rank is ready. Each peer's `COMPLETE` (`5`) packet carries
-its completion records and, for a graph that declares an `OutputReadback` with
-`rank_zero_only = false`, a compact `(nbytes, 32-byte Blake2b-256 digest)` entry (40 bytes
-per binding, preceded by an 8-byte count word) so rank zero can verify cross-rank output
-agreement without shipping raw payloads over the control socket; the records and digest
-trailer of one frame must fit the 64 MiB packet. Ranks must match the rank-control protocol
-version (`12`); packet-framing changes do not require core re-export. When idle (no
-outstanding frames on any rank), rank zero coordinates GPU VMM sleep and wake over
-`SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`), synchronizing local and
-peer CUDA streams before any rank unmaps physical VMM backing and re-creating mappings and
-peer permissions across all ranks before resuming graph execution. When idle, rank zero also
-coordinates online two-tier KV page migration over `MIGRATE_KV` (`18`) and `MIGRATED_KV`
-(`19`), and between-frame RoCE sequence rollover for 32-bit sequence cores (proxy ABIs 9, 10,
-11, and 14) over `PAUSE_ROCE` (`20`), `PAUSED_ROCE` (`21`), `RESET_ROCE` (`22`), and
-`RESUMED_ROCE` (`23`).
+packet. When `Execution.grammar_delivery` is present, each `PREPARE` (`2`) header carries an
+additional 8-byte `grammar_dma_rows` word (`0` for unconstrained steps), and after `COMMIT`
+(`4`) rank zero streams compact bitmasks for constrained steps over `GRAMMAR_MASKS` (`24`)
+(`fence`, `dma_rows`, `used_compact_rows`, `row_mask_index`, and `compact_masks`, bounded to
+the 64 MiB packet limit). Peers validate the complete upload set before acknowledging
+readiness, and graph replay begins only after every rank is ready. Each peer's `COMPLETE`
+(`5`) packet carries its completion records, execution timing (including optional
+`grammar_wait_ns` readiness-wait telemetry), and, for a graph that declares an
+`OutputReadback` with `rank_zero_only = false`, a compact `(nbytes, 32-byte Blake2b-256
+digest)` entry (40 bytes per binding, preceded by an 8-byte count word) so rank zero can
+verify cross-rank output agreement without shipping raw payloads over the control socket; the
+records and digest trailer of one frame must fit the 64 MiB packet. Ranks must match the
+rank-control protocol version (`17`); packet-framing changes do not require core re-export.
+
+A peer that sends `READY` waits up to 120 seconds for `COMMIT`. If an earlier frame
+is still executing on that peer, the wait starts when the earlier frame completes.
+This lets another peer defer `READY` until its outstanding frame releases the copy
+engine for offload. If a KV migration fails without draining after `READY`, the peer
+allows 120 seconds from the failure for `COMMIT` or `DRAIN`. Completing the earlier
+frame does not extend that bound.
+
+A frame's completion deadline starts at `COMMIT` or when the frame reaches the head
+of the queue, whichever is later. An uncommitted head frame waiting for `READY` is
+also bounded to 120 seconds. Wall time still includes preparation and queueing.
+For graphs that consume Engram (`Prefill`, including `TerminalPrefill` and
+`ScoredPrefill`, `Decode`, `Mixed`, and `Speculative`), only successful demand reads
+from disk renew the 120-second stall limit. Advisory cache warming does not count.
+The total completion budget is 600 seconds. Other graph kinds have a fixed 120-second
+limit. Ranks coalesce demand reads into `DISK_PROGRESS` (`25`) reports carrying the
+fence, graph index, and increasing report sequence. Rank zero relays progress to
+other waiting ranks. Reports do not acknowledge graph completion.
+
+When idle (no
+outstanding frames or KV migrations on any rank), rank zero coordinates GPU VMM sleep and
+wake over `SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`), synchronizing
+local and peer CUDA streams before any rank unmaps physical VMM backing and re-creating
+mappings, peer permissions, and `Execution.async_transfers` channels across all ranks before
+resuming graph execution; for cores declaring `Execution.async_transfers`, rank zero follows
+the cross-host `WAKE`/`WOKEN` remap and channel-start barrier with barrier-synchronized
+per-graph `TUNE` (`11`) / `TUNED` (`12`) replay (concurrent across ranks per graph,
+sequential across graphs), polling collective and async-transfer health before marking the
+runtime awake. When idle and awake on discrete-GPU multi-host clusters, rank zero also
+coordinates live VMM KV cache resizing over `RESIZE_KV` (`26`) and `RESIZED_KV` (`27`)
+(`QUERY`, `ALIGN`, and `EXECUTE` sub-operations), verifying cross-host resize-band
+agreement, resolving fixed-point chunk boundaries, and rolling back already-resized peers
+on recoverable admission/OOM failures while failing closed on rollback or protocol errors.
+Rank zero also coordinates non-blocking two-tier KV page
+migration over `MIGRATE_KV` (`18`) and `MIGRATED_KV` (`19`) while graph frames execute—each
+rank copies on its dedicated lowest-priority `KvMigrationWorker` stream—and between-frame
+RoCE sequence rollover for 32-bit sequence cores (proxy ABIs 9, 10, 11, and 14) over
+`PAUSE_ROCE` (`20`), `PAUSED_ROCE` (`21`), `RESET_ROCE` (`22`), and `RESUMED_ROCE` (`23`)
+once outstanding frames and KV migrations drain.
 
 ## Requirements
 
@@ -77,10 +113,10 @@ UID with mode `0700`. Replica sharing is local to each host.
 | --- | --- | --- |
 | Agent control and prestaging | Every agent (reachable by controller and peers) | TCP 29900 (default), encrypted |
 | Serving core payloads | Serving ranks' CX7 interfaces | Dynamic TCP per rank, plain TCP + signature/publisher verification |
-| Serving rendezvous | Rank zero (reachable by peers) | TCP 29800 for Orbit/agent-assisted launches |
+| Serving rendezvous | Rank zero (reachable by peers) | TCP 29800 for Orbit/agent-assisted launches; mutually authenticated (`FLAREAU1`: X25519 + HMAC-SHA256 + HKDF-SHA256) and ChaCha20-Poly1305 encrypted across bootstrap, rendezvous, and tensor-parallel control frames when Orbit agents advertise `rendezvous_auth` or manual ranks pass `--rendezvous-token-file` (unauthenticated plaintext with stderr warning otherwise) |
 | Host prefix record and pool links | Rank zero on rendezvous interface | Dynamic TCP per launch, plaintext (trusted fabric required) |
 | HTTP API and mDNS | Rank zero (`127.0.0.1` default bind) | Operator HTTP port; UDP 5353 (`224.0.0.251`, `ff02::fb`) if non-loopback |
-| Preparation rendezvous and coordination | Preparation rank zero / peers | Operator port (e.g., TCP 29630) + dynamic TCPStore/Gloo ports |
+| Preparation rendezvous and coordination | Preparation rank zero / peers | Operator port (e.g., TCP 29630), shared-token HMAC auth without encryption + dynamic TCPStore/Gloo ports |
 | Preparation checkpoint and export payloads | Preparation hosts' CX7 interfaces | Dynamic TCP per rank, shared-token HMAC auth without encryption |
 
 Bulk core, checkpoint, and export transfers bind local CX7 IPv4 interfaces and fail without
@@ -108,8 +144,31 @@ is independent of the preparation fabric:
 - `--roce-switch-only` restricts routing to all-rank non-LLDP subnets (on 2 ranks, excluding
   cables only when LLDP identifies them); peers follow rank zero for distribution and abort
   on disagreement during transport connect.
-- `Connect RoCE transport` logs local rail devices and an inferred `direct` marker per peer
-  based on subnet/LLDP evidence, not verified reachability.
+- **Automatic rail adaptation (ABI 16) and legacy core detection (ABI <= 15):**
+  - Cores using proxy ABI 16 adapt automatically to the discovered physical rail count (`1` or
+    `2`) across mesh, ring, chain, and hairpin topologies with no flags. Every ABI 16 kernel
+    indexes flags with a fixed stride of `2` and reads the active rail count from the control
+    page word written by `RoceProxy::connect()` before launch.
+  - Legacy cores using proxy ABI <= 15 bake their preparation rail count into captured kernels.
+    For legacy cores containing an engine-owned two-slot collective kernel
+    (`RoceOneshotLaunch`, `RoceRing2AllReduceLaunch`, or an ungated `RoceAllGatherLaunch`),
+    Helios detects that rail count during model load via a single-CTA parity-timeout probe
+    (`spin_limit = 1`), fails startup if the probe fails to execute or decode, verifies
+    cross-rank agreement on the detected count during rendezvous, and resolves serving rails
+    through `helios/src/runtime_core/policy.rs`. Synthetic or twoshot-only legacy cores lacking
+    a compatible engine-owned two-slot kernel log a warning and default to the discovered
+    physical rail count (non-mesh startup rejection requires a detected rail count):
+    - A legacy two-rail mesh core running over one physical route automatically folds both
+      logical rails onto the shared queue pair, posting one unsplit payload RDMA write chained
+      with both rail flags and a single completion.
+    - A legacy one-rail core running over a two-port fabric automatically uses one rail and
+      leaves the second route unused.
+    - A detected legacy two-rail core on a single-rail ring, chain, or hairpin topology is
+      rejected at startup (re-export with ABI 16 for rail-agnostic ring, chain, and hairpin
+      serving).
+- `Connect RoCE transport` logs discovered physical route devices and an inferred `direct`
+  marker per peer based on subnet/LLDP evidence, not verified reachability. A listed device
+  may remain unused when a legacy core uses fewer logical rails than physical routes.
 
 ### RoCE devices and traffic class
 
@@ -137,7 +196,9 @@ traffic_class = 106
   section; each rank's `flare run` reads its own host's file. Ranks exchange traffic classes
   during `Connect RoCE transport` and stop, naming the rank, when they differ, since mismatched
   ranks would carry each link's two directions in different switch priorities. The startup
-  line reports a nonzero class, e.g. `2 rails per peer, traffic class 106: rank 1 ...`.
+  line reports the active rail count (distinguishing logical and physical counts when they
+  differ) and any nonzero class, e.g. `2 rails per peer, traffic class 106: rank 1 ...` or
+  `2 core rails over 1 physical rail per peer, traffic class 106: rank 1 ...`.
 - **Distribution and preparation:** the same devices carry core distribution and Orbit
   prestaging (an agent reads the section at start; restart it after a change). Ignition
   preparation opens only the listed devices for RoCEnante collectives and checkpoint and export
@@ -150,11 +211,16 @@ traffic_class = 106
 ## Manual and agent-assisted serving
 
 Start manual ranks with identical serving options (`--roce-ring` or `--roce-chain` and
-`--transfer-streams 1..64`, default `8`, on rank zero, which propagates routing mode):
+`--transfer-streams 1..64`, default `8`, on rank zero, which propagates routing mode).
+To authenticate and encrypt the serving rendezvous and rank-control TCP connections on
+manual launches, provision an identical owner-only (`chmod 0600`) regular file containing
+64 hex characters or at least 32 random bytes on every host and pass
+`--rendezvous-token-file PATH` (omitting it runs unauthenticated plaintext with a stderr
+warning; `--rendezvous-token-file` is rejected with `--hosts` and on single-host cores):
 
 ```sh
-flare run /data/model.safetensors --rank 0 --rendezvous ZERO_HOST:29800  # rank zero
-flare run --rank R --rendezvous ZERO_HOST:29800                          # each peer R
+flare run /data/model.safetensors --rank 0 --rendezvous ZERO_HOST:29800 --rendezvous-token-file /etc/flare/rv.key  # rank zero
+flare run --rank R --rendezvous ZERO_HOST:29800 --rendezvous-token-file /etc/flare/rv.key                          # each peer R
 ```
 
 Peers pull only their required sparse byte ranges into `--core-cache PATH` (aliases
@@ -165,7 +231,9 @@ exits all ranks before GPU loading.
 
 With paired peer agents, `flare run CORE --hosts PEER1,PEER2,...` runs rank zero locally and
 starts ordered peers using each agent's installed executable (default rendezvous toward the
-first peer on TCP 29800; local rank zero owns process lifetime and forwards peer output). See
+first peer on TCP 29800, preserving rank zero's numeric `%scope_id` for derived link-local IPv6
+addresses; if interface indices differ across hosts, pass an explicit routable `--rendezvous`;
+local rank zero owns process lifetime and forwards peer output). See
 [agent setup and pairing](orbit.md#agent-setup-and-pairing) and [Orbit](orbit.md) for agent
 installation, pairing, cluster setup, persistent groups, detached launches, and updates.
 
@@ -262,6 +330,29 @@ Key preparation constraints:
 - **Admission environment:** Rank zero sends the recipe's non-cache `B12X_*`
   `b12x_environment` settings during admission; each peer applies them with its local
   `kernel_cache` before importing preparation libraries.
+- **Peer-local checkpoint loading (`--local-checkpoint [require|prefer]`):**
+  Opt-in for peers holding rank zero's pinned 40-hex Hub snapshot in local
+  `hub_cache` (`ignition join ADDR:PORT --rank R --ranks N --local-checkpoint`).
+  Admission still receives rank zero's authenticated catalog, non-safetensors
+  metadata, and `.safetensors` headers over the control channel. A local
+  `.safetensors` shard is admitted only for a pinned 40-hex Hub commit SHA
+  (not directory checkpoints or symbolic refs) when it is a regular file whose
+  size and header SHA-256 match rank zero's catalog and opens with `O_DIRECT`
+  (platforms lacking `os.O_DIRECT` fail `require` and fall back to rank zero in
+  `prefer`). `require` (default when no value is given) fails join if any
+  `.safetensors` shard cannot be admitted; `prefer` reads admitted GPU weights
+  locally via `b12x`'s native `O_DIRECT` batch reader (checking file identity
+  before/after every batch and at completion; small CPU reads via
+  `RemoteSource.read()` use buffered `os.pread` with `POSIX_FADV_RANDOM` and
+  `release_read_pages`) and falls back to rank zero for unadmitted shards.
+  Beyond size, header SHA-256, and file identity, payload bytes are trusted per
+  pinned commit. Single-host SM120 loopback native `b12x` loading and physical
+  two-host GB10 SM121 ConnectX-7 exports (`Muse-Glimmer-1.5-30B-NVFP4`, 5
+  shards: base `fabric-tcp`, `require` 5/5 local, mixed-shard `prefer` 3/5
+  local + 2/5 remote, missing-shard `require` rejection, identical `106/106`
+  weight-blob SHA-256 digests, and exact `temperature=0.0` cross-core two-host
+  `flare run` serving over dual-rail RoCE) are qualified. Not qualified:
+  discrete multi-host SM120/SM103 clusters, 3+-host exports, and other recipes.
 - **Warmup timeout widening:** RoCEnante collectives time out after ~20 seconds during
   serving and captured graphs; preparation widens this wait to ~10 minutes during
   compiled-forward warmup alone to tolerate first-use Triton compilation skew across ranks.
@@ -278,6 +369,12 @@ Key preparation constraints:
   execution-relevant `B12X_*` settings and excludes host-local cache directories, worker
   counts, RDMA device and traffic class selectors, and logging flags so distinct hosts share identical relative keys
   (see [tensor-parallel compilation](preparation-development.md#tensor-parallel-compilation)).
+- **Cross-host CuTe object exchange:** Each host keeps a local `B12X_COMPILE_CACHE_DIR`.
+  When `CollectivePreparation` spans multiple hosts, it streams missing winning and cached
+  CuTe `.o` objects over the subgroup Gloo control group in bounded 16 MiB chunks between
+  ranks with matching `b12x.preparation.artifacts.cute_artifact_compatibility_key` digests,
+  verifying SHA-256 and native object headers before atomic publication and falling back to
+  local compilation when a peer is incompatible or an object is unavailable.
 
 ## RoCE ring and chain transport
 
@@ -301,7 +398,7 @@ mutually exclusive, and ranks reject shape mismatches before route planning:
 
 Routing covers RoCEnante one-shot reductions, two-shot reductions, and variable-length
 gathers: GPU programs own collective arithmetic while the native proxy owns routing,
-relay/pacing, and RDMA progress. Cores recording proxy ABI 9, 10, 11, 14, or 15 whose
+relay/pacing, and RDMA progress. Cores recording proxy ABI 9, 10, 11, 14, 15, or 16 whose
 captured graphs use mesh-compatible collectives (`KIND_ONESHOT`, `KIND_PIPE_*`,
 `KIND_VARLEN`) run on mesh, hardware hairpin, or `--roce-proxy` without re-export. Cores
 prepared with `ignition export --roce-ring` whose captured graphs emit closed-ring 1-hop ops
@@ -316,13 +413,13 @@ needs `--roce-ring` or `--roce-chain` during warmup and capture.
   (`5..=16` requires `--roce-proxy`). Startup marks non-neighbor peers lacking direct/switched
   end-to-end rails via `roce_set_hairpin_peers` (`hairpin_transit[peer] == true`; switched
   end-to-end peers stay unpaced). Inline start-of-op credits (4-byte on ABIs 9–14, 8-byte on
-  ABI 15) and small `KIND_ONESHOT` writes whose aggregate per-egress-HCA multi-hop footprint
+  ABIs 15–16) and small `KIND_ONESHOT` writes whose aggregate per-egress-HCA multi-hop footprint
   stays within the `128 KiB` budget run unpaced. Over-budget `KIND_ONESHOT` (`post_op`),
   pipelined (`run_pipe_op`), and variable-length (`run_varlen_op`) collectives post unpaced
   peers first, then interleave hairpin-transit writes across rails in `<= 64 KiB` signaled
   segments capped at `128 KiB` in flight per egress HCA across all multi-hop peers and lanes
   (with an inline `seq` flag on each rail's final segment: 4 bytes on ABIs 9–14, 8 bytes on
-  ABI 15), targeting intermediate ConnectX-7 hairpin RQ occupancy below the `512 KiB` hairpin RQ
+  ABIs 15–16), targeting intermediate ConnectX-7 hairpin RQ occupancy below the `512 KiB` hairpin RQ
   SRAM budget on `mode legacy` with Global Pause (see Qualification below for hardware
   coverage of over-budget `KIND_ONESHOT` and multi-peer per-HCA pacing).
 - **Ring diagonal and chain rails:** In `Shape::HairpinRing`, two-rail equal-length diagonals
@@ -364,19 +461,22 @@ needs `--roce-ring` or `--roce-chain` during warmup and capture.
   own sends to complete before publishing `pipe_done`; the GPU kernel awaits `pipe_done`
   before advancing the epoch that allows overwriting `pipe_send`. Receiving all peer outputs
   alone does not release `pipe_send`.
-- **Proxy ABI and single Rust implementation:** Helios implements both proxy ABI 15
-  (64-bit collective sequences over an 8 KiB control page with 8-byte inline RDMA flags and
-  credits) and proxy ABI 14 (32-bit collective sequences over a 4 KiB control page with
-  4-byte inline RDMA flags and credits) directly in Rust
-  ([`helios/src/execution/roce_proxy/`](../helios/src/execution/roce_proxy/)), dynamically
-  loading `libibverbs.so.1` via `dlopen`/`dlvsym` (`IBVERBS_1.1`) without a C build step.
-  Serving connects 4 queue-pair lanes per rail (`PROXY_LANES = 4`), disables all-gather
-  relay, tags queue-pair rendezvous records with the active wire ABI (`14` for cores
-  recording ABI 9, 10, 11, or 14; `15` for cores recording ABI 15) so every rank verifies
-  matching flag width before connecting, and rejects all other ABI versions (including 12,
-  13, and versions above 15) before replay. `flare_heliopause` exposes the same Rust
-  `RoceProxy` and ABI 15 layout constants directly to `ignition.components.roce` for
-  preparation (`tests/preparation/test_roce_proxy_parity.py`).
+- **Proxy ABI and single Rust implementation:** Helios implements proxy ABI 16
+  (rail-agnostic 64-bit collective sequences over an 8 KiB control page with fixed
+  `ROCE_MAX_RAILS = 2` flag stride and runtime `CTRL16_ACTIVE_RAILS` at byte `0x003C`),
+  legacy proxy ABI 15 (64-bit collective sequences over an 8 KiB control page with 8-byte
+  inline RDMA flags and credits and baked rail stride), and legacy proxy ABI 14 (32-bit
+  collective sequences over a 4 KiB control page with 4-byte inline RDMA flags and credits)
+  directly in Rust ([`helios/src/execution/roce_proxy/`](../helios/src/execution/roce_proxy/)),
+  dynamically loading `libibverbs.so.1` via `dlopen`/`dlvsym` (`IBVERBS_1.1`) without a C
+  build step. Serving connects 4 queue-pair lanes per rail (`PROXY_LANES = 4`), disables
+  all-gather relay, tags queue-pair rendezvous records with the active wire ABI (`14` for
+  cores recording ABI 9, 10, 11, or 14; `15` for cores recording ABI 15; `16` for cores
+  recording ABI 16) so every rank verifies matching flag layout before connecting, and
+  rejects all other ABI versions (including 12, 13, and versions above 16) before replay.
+  `flare_heliopause` exposes the same Rust `RoceProxy` and ABI 16 layout constants directly
+  to `ignition.components.roce` for preparation
+  (`tests/preparation/test_roce_proxy_parity.py`).
 
 ### Protocol model and runtime checks
 
@@ -390,8 +490,17 @@ sequences, fault recovery, or full-model serving correctness.
 
 Helios enforces three runtime safety boundaries around the proxy:
 
-1. **Pre-replay validation:** Validates proxy ABI, collective region layout, and routing
-   tables; rank zero waits until all ranks connect.
+1. **Pre-replay validation and memory isolation:** Bounds decoded fabric endpoint records
+   (`MAX_DECODED_ENDPOINTS = 16` devices per rank and `MAX_LLDP_NEIGHBORS = 64` LLDP neighbors
+   per device), validates proxy ABI, collective region layout, routing tables, peer `RoceBlob`
+   lengths (`2232` bytes), remote address bounds, nonzero active `rkey`s, random 24-bit PSNs,
+   and IPv4-mapped RoCEv2 GIDs against discovered peer endpoints before connecting queue pairs;
+   rank zero waits until all ranks connect. Each HCA registers the full collective region and
+   ring buffer with `IBV_ACCESS_LOCAL_WRITE` only (discarding their `rkey`s) and grants
+   `IBV_ACCESS_REMOTE_WRITE` only on disjoint sub-ranges covering receive/flag slots,
+   control-page credits, optional pipelined/variable-length receive tail, and the ring
+   inbox+ack prefix (3–4 region MRs and 2 ring MRs per HCA), excluding send buffers, the
+   control-page header, `pipe_send`, and outgoing ring descriptors from remote writes.
 2. **Running and post-frame health and poisoning:** Polls CPU proxy liveness while a frame
    is in flight so proxy failure poisons the executor immediately without waiting for GPU kernel
    timeouts, and checks full transport and GPU control-page health after CUDA frame completion
@@ -401,11 +510,11 @@ Helios enforces three runtime safety boundaries around the proxy:
    proxy and destroys queue pairs before releasing memory registrations and core storage, and
    retains those owners until process exit when drain is unconfirmed.
 
-On cores with 64-bit collective sequence numbers (proxy ABI 15, 8 KiB control page), each
-collective sequence runs within `1..=2^63 - 1` (`9,223,372,036,854,775,807`; zero is reserved
-for uninitialized ready words and the healthy error sentinel). Between-frame rollover is
-disabled for ABI 15 cores; sequence exhaustion past `2^63 - 1` fails before posting with
-`RoCE sequence space exhausted`.
+On cores with 64-bit collective sequence numbers (proxy ABIs 15 and 16, 8 KiB control page),
+each collective sequence runs within `1..=2^63 - 1` (`9,223,372,036,854,775,807`; zero is
+reserved for uninitialized ready words and the healthy error sentinel). Between-frame rollover
+is disabled for ABI 15 and ABI 16 cores; sequence exhaustion past `2^63 - 1` fails before
+posting with `RoCE sequence space exhausted`.
 
 On cores with 32-bit collective sequence numbers (proxy ABIs 9, 10, 11, and 14, 4 KiB control
 page), each collective generation runs within `1..=2,147,483,647` across mesh, ring, and chain
@@ -470,7 +579,16 @@ DeepSeek-V4.1-Flash TP4 (default `--roce-ring` ConnectX-7 hardware hairpin
 with `128 KiB` multi-hop pacing in `mode legacy` using an out-of-band
 multi-hop TX Ethertype tagger and Global Pause, zero intermediate
 `rx_out_of_buffer` or RDMA errors); and on two DGX Sparks (GB10 + ConnectX-7
-RoCEv2): dual-ABI serving of both exported legacy ABI 14 TP2 collective cores
+RoCEv2): Qwen4-35B-A3B-NVFP4 TP2 (zero intermediate transit hops) under both
+`--roce-ring` and `--roce-chain` with default hardware hairpin
+(`Shape::HairpinRing` / `Shape::HairpinChain`) and `--roce-proxy`
+(`Shape::Ring` / `Shape::Chain`) on the pure-Rust `roce_proxy`, covering
+preparation via `ignition.components.roce` and `flare_heliopause.RoceProxy`,
+fabric TCP checkpoint and export transfer, signed-core verification on both
+ranks, native `flare run` serving including single and four-way concurrent
+completions, pre-replay shape-mismatch rejection (`--roce-chain` against
+`--roce-ring`), and coordinated `SIGTERM` shutdown; plus dual-ABI serving of
+both exported legacy ABI 14 TP2 collective cores
 (including eight consecutive coordinated between-frame sequence rollovers using
 a temporary threshold-10 qualification build, plus 105 collectives with zero
 spurious rollovers on the unmodified `1 << 30` threshold; the `2^30` count
@@ -480,8 +598,40 @@ pipelined two-shot BF16, and one-shot FP32 (bit-exact on every frame), plus
 `ignition.components.roce` ABI 15 over `flare_heliopause.RoceProxy` across all
 collective kinds in mesh and ring modes and 64-bit sequence boundary graph
 replay crossing `INT32_MAX`, `UINT32_MAX`, and failing cleanly at
-`INT64_MAX + 1`. Not qualified: other recipes, other rank counts, live physical
-`--roce-chain` (`Shape::HairpinChain` is covered by route-planning unit tests),
+`INT64_MAX + 1`, plus coordinated two-host VMM level-2 GPU sleep and wake
+(`POST /v1/sleep`, `POST /v1/wake_up`, `flare orbit sleep`, `flare orbit wake`)
+on Qwen3.8-Flash-Next TP2 (non-`async_transfers`) over dual-rail ConnectX-7
+RoCEv2 (HTTP 400 level-1 rejection on integrated GB10, physical unified-DRAM
+reclamation on both hosts while retaining RDMA memory-region-backed allocations
+and RoCE device counters, HTTP 503 generation rejection and Orbit `sleeping L2`
+reporting across both ranks while sleeping, and repeated post-wake collective
+serving matching pre-sleep greedy output across two sleep/wake cycles (2/2 Orbit
+prompts token-exact; 2/3 HTTP prompts bit-exact, with the third diverging after
+>160 characters at a single TP2 BF16 tie-break)), plus end-to-end
+`Execution.grammar_delivery` serving on `Muse-Glimmer-1.5-30B-NVFP4`
+(`gb10-tp2-cluster`) over dual-rail ConnectX-7 RoCEv2 (`rocep1s0f0,roceP2p1s0f0`,
+driver `580.196.07`), covering single-request strict JSON-schema decoding
+(`json_itl = 5.79 ms/tok`, deterministic greedy repeat exact match across 309
+completion tokens), sustained 6-object strict JSON array generation
+(`121` JSON chunks, `json_itl = 3.89 ms/tok`), four-way concurrent mixed batches
+(two distinct strict JSON schemas plus two unconstrained requests with zero
+cross-lane mask bleed), mid-stream client disconnect during constrained JSON
+generation followed by clean post-cancel constrained recovery, and coordinated
+`SIGTERM` shutdown (`flare_mixed_grammar_decode_steps_total = 66`,
+`flare_grammar_readiness_wait_nanoseconds_total = 2,929,792` (`2.93 ms`
+cumulative wait)), and on two to four DGX Sparks (GB10 + ConnectX-7 RoCEv2) for
+ABI 16 and legacy folding: zero-flag serving of a published legacy ABI 15
+`DeepSeek-V4.1-Flash-1214` TP3 core over 1 HCA (`roceP2p1s0f0`, auto-detected
+`2 core rails over 1 physical rail`, plus fail-closed rejection on 1-rail
+`--roce-ring --roce-proxy`), and ABI 16 cross-fabric zero-recompilation across
+2-Spark mesh (`2-rail -> 1-rail` and `1-rail -> 2-rail`, bit-exact across
+one-shot, two-shot, all-gather, reduce-scatter, gather-shards, and varlen) and
+4-Spark closed ring (`2-rail -> 1-rail` across `ring2`, `ring_rsag`, `ring_rs`,
+and `ring_ag`). Not qualified: other recipes,
+other rank counts, discrete-GPU multi-host physical RoCE level-1 sleep and wake
+(host RAM weight backup and H2D restore), live
+physical 3+/4-node `--roce-chain` with intermediate transit hops (multi-hop
+`Shape::HairpinChain` is covered by route-planning unit tests),
 3+/4-node hardware runs of per-egress-HCA multi-peer pacing, over-budget
 `KIND_ONESHOT` hairpin pacing, multi-hop ring/relay sequence rollover, and
 3+/4-node multi-hop ABI 15 ring/relay collectives (covered by the Rust
@@ -495,11 +645,14 @@ unsupported; stop and restart all ranks together.
 
 | Symptom | Check |
 | --- | --- |
-| `core RoCE kernels use proxy ABI ...` | Align preparation build (`ignition/components/roce`) and serving build; runtime loads ABI 9, 10, 11, 14, or 15. |
+| `core RoCE kernels use proxy ABI ...` | Align preparation build (`ignition/components/roce`) and serving build; runtime loads ABI 9, 10, 11, 14, 15, or 16. |
 | `RoCE endpoint record has no PCIe link field` | Run matching builds with the same route planner on every rank. |
 | `selected RoCE device NAME ...` | The host's `[roce] devices` names a device that does not exist, whose port is not active, or that has no RoCEv2 IPv4 GID; compare with `flare doctor`. |
 | `rank R selected RoCE transport shape ... traffic-class N ...` | Set the same `[roce] traffic_class` on every host. |
 | `RoCE rails have a link to rank ...` or missing GID | Check active ports, IPv4 RoCEv2 GIDs, rank order, and neighbor subnets (link-local needs LLDP; switches need configured subnets). |
 | `rank R selected RoCE transport shape ...` or `rank zero did not select --roce-ring` | Pass `--roce-ring` or `--roce-chain` on rank zero with matching builds. |
 | Preparation auth failed or source changed | Use identical `checkpoint_token_file` contents (mode `0600`) and keep source files immutable during load. |
+| `RoCE queue-pair blob for rank R is ... bytes, expected 2232 bytes` | Run matching Flare builds on every rank (the serialized `RoceBlob` wire format is 2232 bytes). |
+| `rank R remote device D GID does not match discovered IPv4 ...` | Verify each host's active RoCEv2 IPv4 GID matches the address advertised during rendezvous and that no stale peer record was replayed. |
+| `RoCE endpoint record names more than 16 devices` or `invalid RoCE endpoint device name` | Confirm every rank advertises valid bare RDMA device names within the 16-device and 64-LLDP-neighbor decode bounds. |
 | Proxy error, timeout, rollover failure, or `RoCE sequence space exhausted` | Stop all ranks, inspect the originating rank's log, and restart cleanly. |
